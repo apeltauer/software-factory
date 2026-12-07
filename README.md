@@ -1,5 +1,7 @@
 # Software Factory
 
+Optional: Matt Pococks Workflow, siehe docs/pocock-workflow.md (Umbau aktiv in diesem Fork).
+
 Eine Software Factory mit Claude Code, die rund um die Uhr auf deinem eigenen Server läuft.
 
 > 🖥️ **Server:** Die Factory läuft auf einem Linux-VPS. Getestet ist sie auf dem **Hostinger KVM 2** (2 CPU-Kerne, 8 GB RAM) mit der Vorlage „Ubuntu 24.04 mit Claude Code“.
