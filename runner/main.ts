@@ -974,10 +974,48 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   return false;
 }
 
+/** Trägt ein Issue das Freigabe-Label oder einen Status `<label>:<status>`? Dann ist es eine von der Factory bearbeitete Spec. */
+export const isFactoryTracked = (labels: string[], label: string): boolean =>
+  labels.some((n) => n === label || n.startsWith(`${label}:`));
+
+/**
+ * Welche der freigegebenen Issues sind eigene Aufgaben?
+ * - Ohne Elternteil: immer.
+ * - Mit Elternteil, der selbst von der Factory bearbeitet wird (Label oder Status): nein. Das sind die Tickets seiner Spec (Pocock, /to-tickets).
+ * - Mit Elternteil ohne Factory-Label: ja. Das Sub-Issue wurde einzeln freigegeben, der Elternteil dient nur der Gliederung.
+ * Im Zweifel (Elternteil nicht lesbar) bleibt das Sub-Issue Teil seiner Spec, es wird also nicht gestartet.
+ */
+export async function selectTasks(
+  issues: Issue[],
+  label: string,
+  parentLabels: (parent: number) => Promise<string[] | null>,
+): Promise<Issue[]> {
+  const cache = new Map<number, Promise<string[] | null>>();
+  const kept: Issue[] = [];
+  for (const issue of issues) {
+    if (!issue.parent) { kept.push(issue); continue; }
+    const parent = issue.parent.number;
+    if (!cache.has(parent)) cache.set(parent, parentLabels(parent).catch(() => null));
+    const labels = await cache.get(parent)!;
+    if (labels && !isFactoryTracked(labels, label)) kept.push(issue);
+  }
+  return kept;
+}
+
+async function readParentLabels(repo: string, parent: number): Promise<string[] | null> {
+  try {
+    const raw = JSON.parse(await gh(["issue", "view", String(parent), "-R", repo, "--json", "labels"]));
+    return (raw.labels ?? []).map((l: { name: string }) => l.name);
+  } catch (e) {
+    log("parent:unreadable", { repo, parent, error: String(e) });
+    return null;
+  }
+}
+
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
-  const issues: Issue[] = (await listOpenIssues(cfg, repo))
-    // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
-    .filter((i) => !i.parent);
+  // Sub-Issues von Factory-Specs (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec. Ein einzeln freigegebenes Sub-Issue unter
+  // einem Elternteil ohne Factory-Label ist dagegen eine eigene Aufgabe (z. B. L9 unter einem Koordinations-Issue).
+  const issues: Issue[] = await selectTasks(await listOpenIssues(cfg, repo), cfg.label, (p) => readParentLabels(repo, p));
   issues.sort((a, b) => a.number - b.number); // älteste zuerst
   const openNumbers = new Set(issues.map((i) => i.number));
 
