@@ -43,6 +43,40 @@ esac
 if [ "${PHASE:-build}" = "accept" ] && { [ "$STATUS" = "checking" ] || { [ "$STATUS" = "working" ] && [ "$STAGE" != "rework" ]; }; }; then
   STATUS="accepting"; STEP=""
 fi
+# --- GUARDED BEGIN ---
+# Geschützte Kette (S-08): im Dateimodus wird nur `result.json` geschrieben. Kein gh, kein Label, kein Kommentar.
+if [ "${FACTORY_REPORT_MODE:-}" = "file" ]; then
+  OUT="${FACTORY_REPORT_FILE:-/work/.factory/out/result.json}"
+  GPH="${PHASE:-build}"
+  case "$STAGE" in
+    architecture|implementing|verifying) echo "Gemeldet: $STAGE"; exit 0 ;;
+    built) GSTATE=built ;;
+    failed) GSTATE=failed ;;
+    accepted|review) GSTATE=accepted ;;
+    rework) GSTATE=rework ;;
+    unresolved) GSTATE=unresolved ;;
+    question) GSTATE=question ;;
+    *) echo "In der geschützten Kette nicht erlaubt: $STAGE" >&2; exit 2 ;;
+  esac
+  case "$GPH:$GSTATE" in
+    build:built|build:failed|build:question|accept:accepted|accept:rework|accept:unresolved|accept:failed|accept:question) ;;
+    *) echo "Der Zustand $GSTATE passt nicht zur Phase $GPH" >&2; exit 2 ;;
+  esac
+  [ -n "$SUMMARY" ] || { echo "Zusammenfassung fehlt" >&2; exit 2; }
+  GSUM=$(printf '%s' "$SUMMARY" | tr -d '\001-\010\013\014\016-\037\177' | jq -R -s '.[0:1500]')
+  GFIND='[]'
+  case "$GSTATE" in rework|unresolved) { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && [ ! -L "$BODY_FILE" ]; } || { echo "$GSTATE braucht --body-file mit den Befunden" >&2; exit 2; } ;; esac
+  if [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && [ ! -L "$BODY_FILE" ]; then
+    GFIND=$(head -c 65536 "$BODY_FILE" | tr -d '\001-\010\013\014\016-\037\177' | jq -R -s 'split("\n") | map(select(length > 0) | .[0:400]) | .[0:20]')
+  fi
+  mkdir -p "$(dirname "$OUT")"
+  GTMP="$OUT.tmp.$$"
+  jq -n --arg phase "$GPH" --arg state "$GSTATE" --argjson summary "$GSUM" --argjson findings "$GFIND" \
+    '{version: 1, phase: $phase, state: $state, summary: $summary, findings: $findings}' > "$GTMP" && mv -f "$GTMP" "$OUT"
+  echo "Gemeldet: $STAGE"
+  exit 0
+fi
+# --- GUARDED END ---
 [ -n "$SUMMARY" ] || { echo "Zusammenfassung fehlt" >&2; exit 2; }
 case "$STAGE" in question|rejected) [ -n "$QUESTION" ] || { echo "$STAGE braucht --question" >&2; exit 2; } ;; esac
 case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$STAGE braucht --pr <url>" >&2; exit 2; } ;; esac

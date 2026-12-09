@@ -10,6 +10,70 @@ log() { echo "[factory] $*"; }
 MODEL="${MODEL:-opus}"
 export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept = unabhängige Abnahme
 WORKFLOW="${WORKFLOW:-starter-kit}"
+# --- GUARDED BEGIN ---
+# Geschützte Kette (CI-Selbstkorrektur, Issue #71, Abschnitt 7.3 und 8): kein GitHub-Zugang, genau ein claude-Aufruf, Ergebnis nur als Dateien.
+# Der Pfad ohne GUARDED=1 (alles unterhalb dieses Blocks) ist unverändert.
+if [ "${GUARDED:-}" = "1" ]; then
+  FH="${FACTORY_HOME:-/factory}"          # Werkzeuge, Playbooks, Workflows
+  W="${FACTORY_WORK_DIR:-/work}"          # frischer Klon des Hosts; das Verzeichnis selbst ist das Repo
+  OUTDIR="$W/.factory/out"
+  cd "$W"
+  # S-16 Nachweis 2: erste Zeile auf stdout, vor jeder anderen Ausgabe und vor dem claude-Aufruf
+  HEAD_SHA=$(git rev-parse HEAD) && TREE_SHA=$(git rev-parse 'HEAD^{tree}') || { echo "[factory] git rev-parse fehlgeschlagen" >&2; exit 3; }
+  echo "SF-ATTEST start head=$HEAD_SHA tree=$TREE_SHA"
+  mkdir -p "$OUTDIR" || exit 3
+  [ -f "$W/.factory/in/run.json" ] || { log "run.json fehlt"; exit 3; }
+  RUN_PHASE=$(jq -r '.phase // empty' "$W/.factory/in/run.json"); RUN_BASE=$(jq -r '.base // empty' "$W/.factory/in/run.json")
+  RUN_MODE=$(jq -r '.mode // empty' "$W/.factory/in/run.json"); BUDGET=$(jq -r '.budgetUsd // empty' "$W/.factory/in/run.json")
+  [ "$RUN_PHASE" = "$PHASE" ] || { log "run.json passt nicht zur Phase"; exit 3; }
+  case "$PHASE" in build|accept) ;; *) log "ungültige Phase $PHASE"; exit 3 ;; esac
+  case "$RUN_MODE" in ci-fix|rework|accept) ;; *) log "ungültiger Modus $RUN_MODE"; exit 3 ;; esac
+  case "$BUDGET" in ''|*[!0-9.]*) log "ungültiges Budget"; exit 3 ;; esac
+  # L-12: ohne --max-budget-usd gibt es keinen Aufruf
+  claude --help 2>&1 | grep -q -- '--max-budget-usd' || { log "claude kennt --max-budget-usd nicht: kein Aufruf"; exit 4; }
+
+  mkdir -p "$HOME/.claude/skills"
+  [ -d "$FH/workflows/$WORKFLOW/skills" ] && cp -r "$FH/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
+  export GIT_AUTHOR_NAME="Software Factory" GIT_AUTHOR_EMAIL="software-factory@users.noreply.github.com"
+  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+  export FACTORY_REPORT_MODE=file FACTORY_REPORT_FILE="$OUTDIR/result.json" FACTORY_WORK="$W" FACTORY_DEFAULT_BRANCH="${FACTORY_DEFAULT_BRANCH:-main}"
+
+  if [ -f .factory/setup.json ]; then
+    INSTALL=$(jq -r '.install // empty' .factory/setup.json)
+    [ -n "$INSTALL" ] && { bash -lc "$INSTALL" > "$OUTDIR/setup.log" 2>&1 || log "Setup fehlgeschlagen, siehe setup.log"; }
+  fi
+
+  PLAYBOOK="$FH/workflows/guarded/playbook.md"
+  STEP="$FH/workflows/guarded/steps/$RUN_MODE.md"
+  [ -f "$PLAYBOOK" ] && [ -f "$STEP" ] || { log "geschützte Anweisungen fehlen"; exit 3; }
+  PROMPT="$(cat "$W/.factory/in/task.md")
+
+$(sed -e 's/\$ISSUE/'"$ISSUE"'/g' "$STEP")"
+
+  : > "$OUTDIR/claude.jsonl"
+  set +e
+  # L-06: genau ein Aufruf
+  claude -p "$PROMPT" \
+    --append-system-prompt-file "$PLAYBOOK" \
+    --add-dir "$FH/workflows" \
+    --model "$MODEL" \
+    --max-budget-usd "$BUDGET" \
+    --dangerously-skip-permissions \
+    --output-format stream-json --verbose \
+    > "$OUTDIR/claude.jsonl" 2> "$OUTDIR/claude.err" < /dev/null
+  CODE=$?
+  set -e
+  log "Claude Code beendet mit Exit-Code $CODE"
+
+  # Übergabe (Abschnitt 8.3, Schritt 3): Bundle base..HEAD, nur im Bau. Der Host behandelt es als nicht vertrauenswürdig.
+  if [ "$PHASE" = "build" ] && [ -n "$RUN_BASE" ]; then
+    git bundle create "$OUTDIR/candidate.bundle" "factory/$ISSUE" "^$RUN_BASE" >/dev/null 2>&1 || log "kein Bundle (keine neuen Commits?)"
+  fi
+  # Ergebnis-Ereignisse nur als zweite Angabe (L-11), nie als Beleg
+  grep '"type":"result"' "$OUTDIR/claude.jsonl" 2>/dev/null | tail -n 3 || true
+  exit $CODE
+fi
+# --- GUARDED END ---
 
 # Workflow-Skills als Nutzer-Skills bereitstellen (landen nicht im Ziel-Repo)
 mkdir -p "$HOME/.claude/skills"
