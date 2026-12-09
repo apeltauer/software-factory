@@ -1,0 +1,43 @@
+name: Runner tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Das README nennt Node 22.6+ für die Tests. Aktuelles 22.x strippt TypeScript-Typen ohne Zusatzflag.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Tools bereitstellen (jq, bash, git)
+        run: |
+          command -v jq >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq jq; }
+          jq --version
+          bash --version | head -1
+          git --version
+
+      # Enthält die Runner-Tests und die Shell-Tests (factory-verify, factory-ticket, factory-report).
+      # Kein GitHub, kein Docker, keine Secrets: GitHub-Aufrufe sind simuliert.
+      - name: Runner- und Shell-Tests
+        shell: bash
+        run: node --test --test-reporter=spec runner/main.test.ts 2>&1 | tee test.log
+
+      - name: Keine Fehler, keine übersprungenen Tests
+        shell: bash
+        run: |
+          grep -E '^ℹ (tests|pass|fail|skipped|todo) ' test.log
+          grep -qE '^ℹ fail 0$' test.log
+          grep -qE '^ℹ skipped 0$' test.log
+          grep -qE '^ℹ todo 0$' test.log

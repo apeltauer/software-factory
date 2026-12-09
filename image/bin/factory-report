@@ -11,17 +11,20 @@
 # Phase "Abnahme":  factory-report accepted  "<Zusammenfassung>" --pr <url> --body-file <abnahmebericht>
 #                   factory-report rework    "<Zusammenfassung der Befunde>" --body-file <befunde>
 #                   factory-report unresolved "<Zusammenfassung>" --pr <url> --body-file <bericht>   (nur letzte Runde: nicht bestanden, Mensch entscheidet)
+#                   Pocock-Workflow: --tickets-file <nachweise.json> mit den Nachweisen je Ticket (siehe factory-ticket acceptance).
+#                   Bei accepted Pflicht, wenn die Spec offene Tickets hat.
 # Immer:            factory-report failed    "<Grund>"
 set -euo pipefail
 
 STAGE="${1:-}"; SUMMARY="${2:-}"
 shift 2 || true
-QUESTION=""; PR_URL=""; BODY_FILE=""
+QUESTION=""; PR_URL=""; BODY_FILE=""; TICKETS_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --question) QUESTION="$2"; shift 2 ;;
     --pr) PR_URL="$2"; shift 2 ;;
     --body-file) BODY_FILE="$2"; shift 2 ;;
+    --tickets-file) TICKETS_FILE="$2"; shift 2 ;;
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
@@ -47,6 +50,22 @@ case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$
 
 : "${REPO:?}" "${ISSUE:?}"
 PHASE="${PHASE:-build}"
+
+# Nachweise je Ticket (nur Pocock-Workflow, nur Abnahme). Vor jeder Änderung an GitHub prüfen: ohne Nachweise gibt es kein accepted.
+if [ "$PHASE" = "accept" ] && [ "${WORKFLOW:-}" = "pocock" ]; then
+  case "$STAGE" in
+    accepted|review|rework|unresolved)
+      EXPECT=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){subIssues(first:100){nodes{number state}}}}}' \
+        -f o="${REPO%%/*}" -f r="${REPO#*/}" -F n="$ISSUE" \
+        --jq '[.data.repository.issue.subIssues.nodes[] | select(.state == "OPEN") | .number] | join(",")' 2>/dev/null || true)
+      if [ -n "$TICKETS_FILE" ]; then
+        OPTS=(); case "$STAGE" in accepted|review) OPTS=(--expect "$EXPECT" --all-pass) ;; esac
+        factory-ticket acceptance "$TICKETS_FILE" "${OPTS[@]}" || exit 2
+      elif [ -n "$EXPECT" ] && { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; }; then
+        echo "accepted braucht --tickets-file mit den Nachweisen je Ticket (offen: $EXPECT). Siehe factory-ticket acceptance." >&2; exit 2
+      fi ;;
+  esac
+fi
 
 # Status-Label tauschen
 CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
