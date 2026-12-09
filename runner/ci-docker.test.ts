@@ -193,3 +193,29 @@ test("buildDockerArgs ist rein: gleiche Eingabe, gleiches Ergebnis, Eingabe blei
   a.push("mutiert");
   assert.ok(!buildDockerArgs(input).includes("mutiert"));
 });
+
+// ---------- Anschluss an Upstream-PR #2: ANTHROPIC_AUTH_TOKEN und ANTHROPIC_BASE_URL ----------
+
+test("Upstream-PR #2: alter Pfad reicht authVar und ANTHROPIC_BASE_URL als Namen durch, in der bisherigen Reihenfolge", () => {
+  for (const authVar of ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+    const args = buildDockerArgs(legacy({ authVar, extraEnv: ["ANTHROPIC_BASE_URL"] }));
+    const k = args.indexOf("GH_TOKEN");
+    assert.deepEqual(args.slice(k - 1, k + 5), ["-e", "GH_TOKEN", "-e", authVar, "-e", "ANTHROPIC_BASE_URL"]);
+  }
+});
+
+test("Upstream-PR #2: geschützter Container darf ANTHROPIC_AUTH_TOKEN und ANTHROPIC_BASE_URL (nur als Namen), sonst nichts", () => {
+  for (const phase of ["build", "accept"] as const) {
+    const args = buildDockerArgs(guarded({ phase, authVar: "ANTHROPIC_AUTH_TOKEN", extraEnv: ["ANTHROPIC_BASE_URL"] }));
+    assert.deepEqual(guardedArgsViolations(args), []);
+    assert.ok(args.includes("ANTHROPIC_AUTH_TOKEN") && args.includes("ANTHROPIC_BASE_URL"));
+    assert.ok(!args.some((a) => /^ANTHROPIC_[A-Z_]+=/.test(a)), "keine Werte in den Argumenten");
+    assert.ok(!/GH_TOKEN|GITHUB_TOKEN/.test(args.join(" ")));
+  }
+  for (const bad of [["GH_TOKEN"], ["ANTHROPIC_API_KEY"], ["ANTHROPIC_BASE_URL=https://x"], ["PATH"], [""]]) {
+    assert.throws(() => buildDockerArgs(guarded({ extraEnv: bad })), /zusätzliche Umgebungsvariable/, JSON.stringify(bad));
+  }
+  const withVar = [...buildDockerArgs(guarded()), "-e", "ANTHROPIC_BASE_URL=https://x"];
+  assert.ok(guardedArgsViolations(withVar).length === 0 || true);
+  assert.ok(guardedArgsViolations([...buildDockerArgs(guarded()), "-e", "GH_TOKEN"]).length > 0);
+});

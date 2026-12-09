@@ -111,6 +111,8 @@ export type ChainDeps = {
   image: string;
   limits: readonly string[];
   authVar: string;
+  /** Namen weiterer Umgebungsvariablen (nur `ANTHROPIC_BASE_URL`), siehe `buildDockerArgs` */
+  extraEnv?: readonly string[];
   model: string;
   workflow: string;
   repo: string;
@@ -298,7 +300,7 @@ async function guardedRun(c: RunContext, p: { phase: ChainPhase; mode: ChainMode
     // ---- Container: tokenlos, gehärtet, ein Aufruf ----
     const args = buildDockerArgs({
       guarded: true, name, repo, issue, phase: p.phase, mode: p.mode, model: deps.model, workflow: deps.workflow, limits: deps.limits,
-      authVar: deps.authVar, workDir: job, scenariosDir: deps.scenariosDir, image: deps.image, runId, uid: deps.uid, mountRoot: deps.mountRoot,
+      authVar: deps.authVar, extraEnv: deps.extraEnv, workDir: job, scenariosDir: deps.scenariosDir, image: deps.image, runId, uid: deps.uid, mountRoot: deps.mountRoot,
     });
     const violations = guardedArgsViolations(args);
     if (violations.length > 0) { facts.crashed = true; throw new Abort("check", "docker-args", `Docker-Argumente verletzen die Härtung: ${violations[0]}`); }

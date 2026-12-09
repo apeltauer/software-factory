@@ -165,8 +165,8 @@ test("off: die PR-Abfragen sind die bisherigen (je Review-Issue nur die Abfrage 
   const r = await runTick(scenario(), undefined);
   const prCalls = r.calls.filter((c) => c.startsWith("gh pr list"));
   assert.deepEqual(prCalls, [
-    "gh pr list -R <repo> --head factory/2 --state merged --json number,url,state",
-    "gh pr list -R <repo> --head factory/3 --state merged --json number,url,state",
+    "gh pr list -R <repo> --head factory/2 --state merged --json number,url,state,headRefOid",
+    "gh pr list -R <repo> --head factory/3 --state merged --json number,url,state,headRefOid",
   ]);
 });
 
@@ -320,7 +320,8 @@ test("T-60 der Start-Pfad ruft docker run mit den bisherigen Argumenten auf (lä
   assert.ok(run, "docker run wurde aufgerufen");
   const args = run.slice(1);
   assert.deepEqual(args.slice(0, 4), ["run", "-d", "--name", "sf-<repo->1"]);
-  assert.ok(args.includes("GH_TOKEN") && args.includes("CLAUDE_CODE_OAUTH_TOKEN") || args.includes("ANTHROPIC_API_KEY"));
+  assert.ok(args.includes("GH_TOKEN") && (args.includes("ANTHROPIC_AUTH_TOKEN") || args.includes("CLAUDE_CODE_OAUTH_TOKEN") || args.includes("ANTHROPIC_API_KEY")));
+  assert.ok(args.includes("ANTHROPIC_BASE_URL"), "Gateway-URL wird durchgereicht (Upstream-PR #2)");
   assert.ok(!args.includes("--cap-drop") && !args.includes("--user") && !args.includes("--security-opt"), "der alte Pfad ist nicht gehärtet und nicht verändert");
   assert.ok(args.includes("GUARDED=1") === false);
   assert.ok(args.includes("<data>/jobs/<repo__>__1:/work"));

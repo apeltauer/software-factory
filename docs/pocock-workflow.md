@@ -126,6 +126,18 @@ Der Code des Umbaus bleibt drin, nur der Workflow wechselt.
 
 - **Matts Skills, die nur Menschen starten dürfen** (`/to-tickets`, `/implement-spec`, `/implement`), startet die Factory selbst, jeweils mit eigenem Aufruf und frischem Kontext. Ein Agent kann sie nicht von sich aus aufrufen.
 - **Die Zerlegung in Tickets fragt nicht nach.** In Matts Original segnest du sie im Chat ab. In der Factory entscheidet der Agent und schreibt die Zerlegung nur zur Info ins Issue.
-- **Tickets bekommen kein Factory-Label.** Sie werden zusammen mit ihrer Spec in einem Lauf umgesetzt und beim Merge des Pull Requests geschlossen.
+- **Tickets bekommen kein `factory`-Label.** Sie werden zusammen mit ihrer Spec in einem Lauf umgesetzt. Ihren Fortschritt zeigen die Labels `ticket:*` (siehe unten). Geschlossen werden sie erst nach dem Merge und nur, wenn sie nachweislich verifiziert sind.
+- **Fortschritt der Tickets:** Jedes Sub-Issue der Spec trägt genau ein Statuslabel. Nur der Runner setzt es. Der Agent meldet lokal mit `factory-ticket`, die Abnahme liefert Nachweise je Kriterium.
+
+  | Label | Bedeutung |
+  |---|---|
+  | `ticket:open` | noch nicht begonnen |
+  | `ticket:in-progress` | wird gerade umgesetzt (nur solange ein Bau-Lauf aktiv ist) |
+  | `ticket:implemented` | umgesetzt gemeldet, noch nicht geprüft |
+  | `ticket:verified` | Pflicht-Checks grün auf dem gepushten Stand **und** alle Kriterien in der unabhängigen Abnahme mit Nachweis bestanden |
+  | `ticket:done` | verifiziert, gemergt, Issue geschlossen |
+  | `ticket:blocked` | wartet auf eine Abhängigkeit (`blocked by`) oder vom Agenten gemeldet |
+
+  Ein Commit allein ändert nichts. Ein verifiziertes Ticket zählt intern als erfüllte Abhängigkeit, das GitHub-Issue bleibt aber bis zum Merge offen. Nach dem Merge schließt die Factory nur Tickets, die auf genau dem gemergten Commit verifiziert wurden. Alle anderen bleiben offen und werden im Spec-Issue gemeldet. Wird ein Ticket vorher von jemand anderem geschlossen, meldet die Factory das im Spec-Issue, öffnet es aber nicht wieder.
 - **Limits:** Sub-Agents arbeiten parallel. Das geht schneller, verbraucht aber auch schneller deine Claude-Limits.
 - **Getestet:** Ubuntu 24.04 auf einem Hostinger KVM 2, Next.js-Projekt, Spec mit einem Ticket. Größere Specs mit vielen Tickets sind vorgesehen, aber noch wenig erprobt.

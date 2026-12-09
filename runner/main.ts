@@ -140,12 +140,28 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
   try { return JSON.parse(readJobFile(path, maxBytes) ?? ""); } catch { return null; }
 };
 
+/**
+ * Login der Agent-Container. Reihenfolge: ANTHROPIC_AUTH_TOKEN (z. B. Gateway oder Proxy), CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY.
+ * An die Container geht nur dieses eine Zugangsdatum (Least Privilege) plus ANTHROPIC_BASE_URL, das kein Geheimnis ist
+ * und für ein Gateway nötig sein kann.
+ */
+export type AgentEnv = Record<string, string | undefined>;
+export function agentAuthVar(env: AgentEnv = process.env): string {
+  return env.ANTHROPIC_AUTH_TOKEN ? "ANTHROPIC_AUTH_TOKEN" : env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
+}
+export const hasAgentLogin = (env: AgentEnv = process.env) =>
+  !!(env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY);
+/** `-e NAME`-Paare für `docker run`: nur Namen. Die Werte kommen aus der Umgebung des Runners, nie aus der Kommandozeile. */
+export function agentEnvArgs(env: AgentEnv = process.env): string[] {
+  return [agentAuthVar(env), "ANTHROPIC_BASE_URL"].flatMap((n) => ["-e", n]);
+}
+
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -207,7 +223,7 @@ export function reworksSinceApproval(issue: Issue): number {
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
   issue.comments.forEach((c, i) => { if (isFactoryComment(c)) last = i; });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
+  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && !c.body.includes(TICKET_MARK) && isTrusted(cfg, loginOf(c)));
 }
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
@@ -222,8 +238,297 @@ async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
 }
 
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
-  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
-  return prs[0] as { number: number; url: string; state: string } | undefined;
+  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state,headRefOid"]));
+  return prs[0] as { number: number; url: string; state: string; headRefOid?: string } | undefined;
+}
+
+// ---------- Fortschritt der Tickets (Sub-Issues der Spec) ----------
+// Die Tickets sind die nativen GitHub-Sub-Issues der Spec. Der Zustand eines Tickets ist genau ein Label `ticket:<zustand>`.
+// Nur der Runner setzt diese Labels. Der Agent meldet lokal (/work/tickets.json), die Abnahme liefert Nachweise (/work/acceptance.json).
+// GitHub-Abhängigkeiten (blockedBy) und interner Fortschritt bleiben getrennt: Ein intern verifiziertes Ticket gilt als erfüllte Abhängigkeit,
+// das GitHub-Issue bleibt aber offen und wird erst nach dem Merge des PRs geschlossen.
+
+/** Eigene Meldungen der Factory an Tickets und Spec. Sie tragen absichtlich nicht den Marker der Phasen und zählen nie als Antwort. */
+export const TICKET_MARK = "<!-- sf-ticket:";
+
+export type TicketLabel = "open" | "in-progress" | "implemented" | "verified" | "done" | "blocked";
+export const TICKET_LABELS: Record<TicketLabel, { name: string; color: string; description: string }> = {
+  open: { name: "ticket:open", color: "ededed", description: "Ticket: noch nicht begonnen" },
+  "in-progress": { name: "ticket:in-progress", color: "fbca04", description: "Ticket: wird gerade umgesetzt" },
+  implemented: { name: "ticket:implemented", color: "1d76db", description: "Ticket: umgesetzt, noch nicht geprüft" },
+  verified: { name: "ticket:verified", color: "0e8a16", description: "Ticket: Checks und unabhängige Abnahme bestanden" },
+  done: { name: "ticket:done", color: "5319e7", description: "Ticket: verifiziert und gemergt" },
+  blocked: { name: "ticket:blocked", color: "d93f0b", description: "Ticket: wartet auf eine Abhängigkeit oder Klärung" },
+};
+
+export type TicketNode = {
+  number: number;
+  state: "OPEN" | "CLOSED";
+  labels: string[];
+  blockedBy: { number: number; state: "OPEN" | "CLOSED" }[];
+};
+export type TicketReport = { state: "started" | "implemented" | "blocked"; summary?: string };
+export type TicketResult = "pass" | "fail" | "unproven";
+
+/** Meldungen des Agenten aus tickets.json. Der Agent ist nicht vertrauenswürdig: nur echte Sub-Issues und bekannte Zustände. */
+export function sanitizeReports(raw: unknown, known: Set<number>): Record<number, TicketReport> {
+  const out: Record<number, TicketReport> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const n = Number(key);
+    if (!Number.isInteger(n) || !known.has(n) || !value || typeof value !== "object") continue;
+    const { state, summary } = value as { state?: unknown; summary?: unknown };
+    if (state !== "started" && state !== "implemented" && state !== "blocked") continue;
+    out[n] = { state, summary: typeof summary === "string" ? redact(summary).slice(0, 500) : undefined };
+  }
+  return out;
+}
+
+/**
+ * Ergebnis der Abnahme je Ticket aus acceptance.json: `{"tickets":[{"number":61,"criteria":[{"text":"…","pass":true,"evidence":"S-3"}]}]}`.
+ * Bestanden zählt nur mit mindestens einem Kriterium, lauter `pass: true` und einem Nachweis je Kriterium.
+ */
+export function parseAcceptance(raw: unknown, known: Set<number>): Record<number, TicketResult> {
+  const out: Record<number, TicketResult> = {};
+  const list = (raw as any)?.tickets;
+  if (!Array.isArray(list)) return out;
+  for (const t of list) {
+    const n = Number(t?.number);
+    if (!Number.isInteger(n) || !known.has(n) || !Array.isArray(t.criteria)) continue;
+    const crit: any[] = t.criteria;
+    let r: TicketResult;
+    if (crit.some((c) => c?.pass === false)) r = "fail";
+    else if (crit.length > 0 && crit.every((c) => c?.pass === true && typeof c.evidence === "string" && c.evidence.trim() !== "")) r = "pass";
+    else r = "unproven";
+    // Mehrere Einträge zu einem Ticket: Fehlschlag schlägt alles, "nicht belegt" schlägt Bestanden
+    const prev = out[n];
+    out[n] = prev === "fail" || r === "fail" ? "fail" : prev === "unproven" || r === "unproven" ? "unproven" : "pass";
+  }
+  return out;
+}
+
+/** Verifiziert wird nur mit grünen Checks auf genau dem gepushten Stand. Fehlschläge setzen die Verifizierung zurück. */
+export function applyAcceptance(
+  verified: Record<number, string>, results: Record<number, TicketResult>, checksOk: boolean, headSha: string,
+): { verified: Record<number, string>; failed: number[] } {
+  const next = { ...verified };
+  const failed: number[] = [];
+  for (const [key, r] of Object.entries(results)) {
+    const n = Number(key);
+    if (r === "fail") { delete next[n]; failed.push(n); }
+    else if (r === "pass" && checksOk && headSha) next[n] = headSha;
+  }
+  return { verified: next, failed };
+}
+
+export type TicketContext = {
+  reports: Record<number, TicketReport>;
+  /** Ticket → Commit, auf dem es verifiziert wurde (vom Runner geführt) */
+  verified: Record<number, string>;
+  /** Läuft gerade ein Bau-Lauf für diese Spec? Nur dann kann ein Ticket „in Arbeit" sein. */
+  buildRunning: boolean;
+};
+
+/** Der eine Zustand, den ein offenes Ticket jetzt haben soll. */
+export function desiredTicketLabel(node: TicketNode, ctx: TicketContext): TicketLabel {
+  if (ctx.verified[node.number]) return "verified";
+  const report = ctx.reports[node.number];
+  if (report?.state === "implemented") return "implemented";
+  if (report?.state === "blocked") return "blocked";
+  // Eine Abhängigkeit ist erfüllt, wenn ihr Ticket geschlossen oder intern verifiziert ist (das Issue bleibt bis zum Merge offen)
+  const unmet = node.blockedBy.some((b) => b.state === "OPEN" && !ctx.verified[b.number]);
+  if (unmet) return "blocked";
+  if (report?.state === "started" && ctx.buildRunning) return "in-progress";
+  return "open";
+}
+
+export type TicketAction =
+  | { kind: "label"; number: number; set: TicketLabel; remove: string[]; comment?: string }
+  | { kind: "closed-early"; number: number };
+
+/** Plan für einen Durchlauf: nur Abweichungen vom Soll. Ein zweiter Durchlauf mit gleichem Stand liefert nichts. */
+export function planTicketUpdates(nodes: TicketNode[], ctx: TicketContext): TicketAction[] {
+  const actions: TicketAction[] = [];
+  for (const node of nodes) {
+    if (node.state === "CLOSED") {
+      // Vor dem Merge geschlossen: nur melden, nicht ändern und nicht wieder öffnen
+      if (!node.labels.includes(TICKET_LABELS.done.name)) actions.push({ kind: "closed-early", number: node.number });
+      continue;
+    }
+    const set = desiredTicketLabel(node, ctx);
+    const have = node.labels.filter((l) => l.startsWith("ticket:"));
+    if (have.length === 1 && have[0] === TICKET_LABELS[set].name) continue;
+    const remove = have.filter((l) => l !== TICKET_LABELS[set].name);
+    let comment: string | undefined;
+    if (set === "verified") comment = `✅ **Verifiziert** auf Commit \`${ctx.verified[node.number].slice(0, 7)}\`: Pflicht-Checks grün, alle Akzeptanzkriterien in der unabhängigen Abnahme mit Nachweis bestanden. Das Issue bleibt bis zum Merge des Pull Requests offen.`;
+    if (set === "blocked") {
+      const unmet = node.blockedBy.filter((b) => b.state === "OPEN" && !ctx.verified[b.number]).map((b) => `#${b.number}`);
+      const reason = ctx.reports[node.number]?.state === "blocked"
+        ? `Der Agent meldet: ${ctx.reports[node.number].summary ?? "ohne Angabe"}`
+        : `Wartet auf ${unmet.join(", ")}.`;
+      comment = `⛔ **Blockiert.** ${reason}`;
+    }
+    actions.push({ kind: "label", number: node.number, set, remove, comment });
+  }
+  return actions;
+}
+
+/** Nach dem Merge: nur Tickets schließen, die auf genau dem gemergten Stand verifiziert wurden. */
+export function planTicketClosing(nodes: TicketNode[], verified: Record<number, string>, mergedSha: string) {
+  const proven = (n: number) => !!mergedSha && verified[n] === mergedSha;
+  return {
+    close: nodes.filter((n) => n.state === "OPEN" && proven(n.number)).map((n) => n.number),
+    relabel: nodes.filter((n) => n.state === "CLOSED" && proven(n.number) && !n.labels.includes(TICKET_LABELS.done.name)).map((n) => n.number),
+    keepOpen: nodes.filter((n) => n.state === "OPEN" && !proven(n.number)).map((n) => n.number),
+    closedUnverified: nodes.filter((n) => n.state === "CLOSED" && !proven(n.number) && !n.labels.includes(TICKET_LABELS.done.name)).map((n) => n.number),
+  };
+}
+
+// Dauerhafter Zustand pro Spec (nur Runner): Ticket → Commit der Verifizierung. Getrennt vom allgemeinen Issue-Zustand,
+// denn der wird nach jedem Lauf zurückgesetzt.
+type TicketState = { verified: Record<number, string> };
+const ticketStateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `tickets__${repo.replace("/", "__")}__${n}.json`);
+export function getTicketState(cfg: Config, repo: string, n: number): TicketState {
+  try {
+    const raw = JSON.parse(readFileSync(ticketStateFile(cfg, repo, n), "utf8"));
+    const verified: Record<number, string> = {};
+    for (const [k, v] of Object.entries(raw?.verified ?? {})) if (Number.isInteger(Number(k)) && typeof v === "string") verified[Number(k)] = v;
+    return { verified };
+  } catch { return { verified: {} }; }
+}
+/** Protokoll aller Abnahme-Nachweise bis zum Merge. Liegt beim Runner (nicht im Job-Ordner, den der Container beschreiben kann). */
+const ticketHistoryFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `tickets__${repo.replace("/", "__")}__${n}.history.jsonl`);
+function setTicketState(cfg: Config, repo: string, n: number, s: TicketState) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  writeFileSync(ticketStateFile(cfg, repo, n), JSON.stringify(s));
+}
+
+/** Hinweis für den Bau-Lauf, damit erledigte Tickets nicht erneut umgesetzt werden. */
+export function ticketHint(cfg: Config, repo: string, n: number): string {
+  const verified = Object.keys(getTicketState(cfg, repo, n).verified).map(Number).sort((a, b) => a - b);
+  const raw = readJobJson(join(jobDir(cfg, repo, n), "tickets.json"));
+  const implemented = Object.entries(raw && typeof raw === "object" ? raw : {})
+    .filter(([k, v]) => Number.isInteger(Number(k)) && (v as any)?.state === "implemented" && !verified.includes(Number(k)))
+    .map(([k]) => Number(k)).sort((a, b) => a - b);
+  const parts: string[] = [];
+  if (verified.length) parts.push(`Bereits verifizierte Tickets, nicht erneut umsetzen: ${verified.map((x) => `#${x}`).join(", ")}`);
+  if (implemented.length) parts.push(`Bereits als umgesetzt gemeldet, noch nicht verifiziert (nicht neu schreiben, nur bei Befunden anpassen): ${implemented.map((x) => `#${x}`).join(", ")}`);
+  return parts.join(". ");
+}
+
+const ticketLabelsReady = new Set<string>();
+async function ensureTicketLabels(repo: string) {
+  if (ticketLabelsReady.has(repo)) return;
+  for (const l of Object.values(TICKET_LABELS)) {
+    await gh(["label", "create", l.name, "-R", repo, "--color", l.color, "--description", l.description, "--force"]);
+  }
+  ticketLabelsReady.add(repo);
+}
+
+async function fetchTickets(repo: string, specNumber: number): Promise<TicketNode[]> {
+  const [owner, name] = repo.split("/");
+  const query = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){subIssues(first:100){nodes{number state labels(first:30){nodes{name}} blockedBy(first:50){nodes{number state}}}}}}}`;
+  const out = JSON.parse(await gh(["api", "graphql", "-f", `query=${query}`, "-f", `o=${owner}`, "-f", `r=${name}`, "-F", `n=${specNumber}`]));
+  const nodes: any[] = out?.data?.repository?.issue?.subIssues?.nodes ?? [];
+  return nodes.map((x) => ({
+    number: x.number, state: x.state === "CLOSED" ? "CLOSED" : "OPEN",
+    labels: (x.labels?.nodes ?? []).map((l: any) => l.name),
+    blockedBy: (x.blockedBy?.nodes ?? []).map((b: any) => ({ number: b.number, state: b.state === "CLOSED" ? "CLOSED" : "OPEN" })),
+  }));
+}
+
+async function ticketComment(repo: string, n: number, marker: string, text: string) {
+  await gh(["issue", "comment", String(n), "-R", repo, "--body-file", "-"], `${TICKET_MARK}${marker} -->\n${text}`);
+}
+const ticketLabelArgs = (set: TicketLabel, remove: string[]) =>
+  ["--add-label", TICKET_LABELS[set].name, ...remove.flatMap((l) => ["--remove-label", l])];
+const hasTicketMarker = (spec: Issue, marker: string) =>
+  spec.comments.some((c) => loginOf(c) === FACTORY_LOGIN && c.body.includes(`${TICKET_MARK}${marker} -->`));
+
+/** Gleicht die Ticket-Labels einer Spec mit dem tatsächlichen Stand ab. Zustandsbasiert, deshalb beliebig oft wiederholbar. */
+export async function reconcileTickets(cfg: Config, repo: string, spec: Issue, buildRunning: boolean) {
+  const nodes = await fetchTickets(repo, spec.number);
+  if (nodes.length === 0) return;
+  const known = new Set(nodes.map((x) => x.number));
+  const ctx: TicketContext = {
+    reports: sanitizeReports(readJobJson(join(jobDir(cfg, repo, spec.number), "tickets.json")), known),
+    verified: getTicketState(cfg, repo, spec.number).verified,
+    buildRunning,
+  };
+  const actions = planTicketUpdates(nodes, ctx);
+  if (actions.length === 0) return;
+  await ensureTicketLabels(repo);
+  for (const a of actions) {
+    if (a.kind === "label") {
+      await gh(["issue", "edit", String(a.number), "-R", repo, ...ticketLabelArgs(a.set, a.remove)]);
+      if (a.comment) await ticketComment(repo, a.number, a.set, a.comment);
+      log("ticket:state", { repo, spec: spec.number, ticket: a.number, state: a.set });
+    } else {
+      const marker = `early:${a.number}`;
+      if (hasTicketMarker(spec, marker)) continue;
+      await ticketComment(repo, spec.number, marker,
+        `⚠️ Das Ticket #${a.number} wurde geschlossen, **bevor** der Pull Request gemergt wurde. Die Factory hat es nicht geschlossen, nicht wieder geöffnet und zählt es nicht als verifiziert.`);
+      spec.comments.push({ author: { login: FACTORY_LOGIN }, body: `${TICKET_MARK}${marker} -->`, createdAt: new Date().toISOString() });
+    }
+  }
+}
+
+/** Nach einem Abnahme-Lauf: Nachweise je Ticket festhalten. Verifiziert wird nur mit grünen Checks auf dem gepushten Stand. */
+export async function recordAcceptance(cfg: Config, repo: string, specNumber: number) {
+  const dir = jobDir(cfg, repo, specNumber);
+  const nodes = await fetchTickets(repo, specNumber);
+  if (nodes.length === 0) return;
+  const known = new Set(nodes.map((x) => x.number));
+  const acceptance = readJobJson(join(dir, "acceptance.json"));
+  const results = parseAcceptance(acceptance, known);
+  if (Object.keys(results).length === 0) return;
+  let head = "";
+  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${specNumber}`, "--jq", ".object.sha"])).trim(); } catch {}
+  const verify = readJobJson(join(dir, "verify.json"));
+  const checksOk = verify?.ok === true && Array.isArray(verify.results) && verify.results.length > 0 && !!head && verify.sha === head;
+  const state = getTicketState(cfg, repo, specNumber);
+  const { verified, failed } = applyAcceptance(state.verified, results, checksOk, head);
+  setTicketState(cfg, repo, specNumber, { verified });
+  // Nachweise bleiben bis zum Merge erhalten, auch wenn die Datei im Job-Ordner beim nächsten Lauf ersetzt wird
+  appendFileSync(ticketHistoryFile(cfg, repo, specNumber), JSON.stringify({ at: new Date().toISOString(), sha: head, checksOk, results, acceptance }) + "\n");
+  if (failed.length > 0) {
+    // Zurück in die Entwicklung: die Meldungen dieser Tickets gelten nicht mehr
+    const ledger = readJobJson(join(dir, "tickets.json"));
+    if (ledger && typeof ledger === "object" && !Array.isArray(ledger)) {
+      for (const n of failed) delete ledger[n];
+      try { writeJobFile(join(dir, "tickets.json"), JSON.stringify(ledger)); } catch (e) { log("tickets:ledger-error", { error: String(e) }); }
+    }
+  }
+  log("ticket:acceptance", { repo, spec: specNumber, checksOk, verified: Object.keys(verified).length, failed });
+}
+
+/** Nach dem Merge: verifizierte Tickets schließen, alles andere offen lassen und melden. Wirft bei GitHub-Fehlern, damit der Aufrufer es erneut versucht. */
+export async function closeTicketsAfterMerge(cfg: Config, repo: string, spec: Issue, mergedSha: string) {
+  const nodes = await fetchTickets(repo, spec.number);
+  if (nodes.length === 0) return;
+  const plan = planTicketClosing(nodes, getTicketState(cfg, repo, spec.number).verified, mergedSha);
+  const label = (n: number) => nodes.find((x) => x.number === n)!.labels.filter((l) => l.startsWith("ticket:") && l !== TICKET_LABELS.done.name);
+  if (plan.close.length || plan.relabel.length) await ensureTicketLabels(repo);
+  for (const n of [...plan.close, ...plan.relabel]) {
+    await gh(["issue", "edit", String(n), "-R", repo, ...ticketLabelArgs("done", label(n))]);
+  }
+  for (const n of plan.close) {
+    await gh(["issue", "close", String(n), "-R", repo, "--reason", "completed", "--comment",
+      `✅ Abgeschlossen: verifiziert auf Commit \`${mergedSha.slice(0, 7)}\` und mit dem Pull Request gemergt.`]);
+    log("ticket:closed", { repo, spec: spec.number, ticket: n });
+  }
+  const open = plan.keepOpen.map((n) => `#${n}`);
+  const unverified = plan.closedUnverified.map((n) => `#${n}`);
+  if ((open.length || unverified.length) && !hasTicketMarker(spec, "merge-report")) {
+    await ticketComment(repo, spec.number, "merge-report", [
+      `⚠️ Der Pull Request ist gemergt, aber nicht alle Tickets sind nachweislich verifiziert.`,
+      open.length ? `- **Bleiben offen** (nicht auf dem gemergten Stand verifiziert): ${open.join(", ")}` : "",
+      unverified.length ? `- **Geschlossen ohne Verifizierung** (nicht von der Factory): ${unverified.join(", ")}` : "",
+      `_Die Factory schließt oder öffnet hier nichts mehr von sich aus. Bitte prüfen._`,
+    ].filter(Boolean).join("\n"));
+  }
+  rmSync(ticketStateFile(cfg, repo, spec.number), { force: true });
+  rmSync(ticketHistoryFile(cfg, repo, spec.number), { force: true });
 }
 
 // ---------- Board (GitHub Projects, optional) ----------
@@ -324,7 +629,7 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
-  const comments = issue.comments.map((c) => {
+  const comments = issue.comments.filter((c) => !c.body.includes(TICKET_MARK)).map((c) => {
     const who = loginOf(c) || "unbekannt";
     if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Kommentar ausgeblendet: ${who} ist für die Factory nicht berechtigt. Nicht beachten.)_`;
@@ -373,8 +678,10 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
-  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
+  // tickets.json bleibt bewusst liegen: Meldungen des Agenten überstehen Wiederaufnahme und Neustart
+  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json"]) rmSync(join(dir, f), { force: true });
+  const hint = cfg.workflow === "pocock" && phase === "build" ? ticketHint(cfg, repo, issue.number) : "";
+  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra, hint].filter(Boolean).join(". ") || undefined));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
     await comment(repo, issue.number, "claimed",
@@ -389,13 +696,12 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
   // Die Argumente baut `buildDockerArgs` (ci-docker.ts); `guarded: false` ist der bisherige Weg, Byte für Byte (T-60).
   // Die Werte von GH_TOKEN und dem Claude-Zugang kommen aus der Umgebung, nicht aus der Kommandozeile.
   await docker(buildDockerArgs({
     guarded: false, name, repo, issue: issue.number, phase, mode, model: cfg.model, workflow: cfg.workflow,
-    limits: agentLimits(cfg), authVar, workDir: dir, scenariosDir: scen, image: await imageFor(cfg, repo),
+    limits: agentLimits(cfg), authVar: agentAuthVar(), extraEnv: ["ANTHROPIC_BASE_URL"], workDir: dir, scenariosDir: scen, image: await imageFor(cfg, repo),
   }), { GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
 }
@@ -438,6 +744,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   const ended = !problem;
+  // Abnahme beendet: Nachweise je Ticket festhalten (ein Fehler hier darf den Lauf nicht kippen)
+  if (ended && c.phase === "accept" && cfg.workflow === "pocock") {
+    await recordAcceptance(cfg, c.repo, c.issue).catch((e) => log("ticket:record-error", { repo: c.repo, issue: c.issue, error: String(e) }));
+  }
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
 
   log("job:finished", {
@@ -644,10 +954,9 @@ async function maybeImprove(cfg: Config, freeSlots: number) {
   if (!existsSync(metrics)) writeFileSync(metrics, "");
   chownSync(work, CONTAINER_UID, CONTAINER_UID);
   const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["run", "-d", "--name", "sf-improve", "--label", "sf.improve=1",
     ...agentLimits(cfg),
-    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, "-e", "GH_TOKEN", "-e", authVar,
+    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, "-e", "GH_TOKEN", ...agentEnvArgs(),
     "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
     "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken });
   log("improve:started", { repo: cfg.factoryRepo });
@@ -713,7 +1022,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    if (await findPr(repo, issue.number, "merged")) {
+    const mergedPr = await findPr(repo, issue.number, "merged");
+    if (mergedPr) {
+      if (cfg.workflow === "pocock") {
+        // Erst die verifizierten Tickets schließen. Schlägt das fehl, bleibt das Issue im Review und der nächste Durchlauf versucht es erneut.
+        try { await closeTicketsAfterMerge(cfg, repo, issue, mergedPr.headRefOid ?? ""); }
+        catch (e) { log("ticket:close-error", { repo, issue: issue.number, error: String(e) }); continue; }
+      }
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
@@ -726,6 +1041,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   for (const issue of issues) {
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
+    if (cfg.workflow === "pocock" && ["working", "accepting", "review", "question", "failed"].includes(status ?? "")) {
+      await reconcileTickets(cfg, repo, issue, running?.phase === "build")
+        .catch((e) => log("ticket:reconcile-error", { repo, issue: issue.number, error: String(e) }));
+    }
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
@@ -820,12 +1139,13 @@ async function tick(cfg: Config) {
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
-    log("config:error", { error: "Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt" });
+  if (!hasAgentLogin()) {
+    log("config:error", { error: "Weder ANTHROPIC_AUTH_TOKEN noch CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt" });
     process.exit(1);
   }
-  if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
-    log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
+  const logins = ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"].filter((n) => process.env[n]);
+  if (logins.length > 1) {
+    log("config:warning", { warning: `Mehrere Login-Arten gesetzt (${logins.join(", ")}). Es wird nur ${agentAuthVar()} an die Jobs gegeben.` });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();

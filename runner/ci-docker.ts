@@ -27,6 +27,8 @@ type Common = {
   limits: readonly string[];
   /** Name der Umgebungsvariable mit dem Claude-Zugang; der Wert kommt aus der Umgebung des Runners, nie aus den Argumenten */
   authVar: string;
+  /** Weitere Umgebungsvariablen, die nur als Name (`-e NAME`) durchgereicht werden. Erlaubt ist nur `ANTHROPIC_BASE_URL` (kein Geheimnis). */
+  extraEnv?: readonly string[];
   /** Host-Verzeichnis, das als `/work` eingehängt wird */
   workDir: string;
   /** Host-Verzeichnis der Testszenarien (nur Prüfung und Abnahme) */
@@ -49,7 +51,10 @@ export type DockerArgsInput =
 /** Variablen, die ein geschützter Container nie bekommt, und Pfadbestandteile, die nie eingehängt werden (S-02, S-10) */
 export const FORBIDDEN_ENV: readonly RegExp[] = [/^GH_/, /^GITHUB_/, /TOKEN/i, /SECRET/, /PASSWORD/i, /^SSH_/, /^NETRC/];
 export const FORBIDDEN_MOUNT = /(^|\/)(docker\.sock|\.ssh|\.netrc|\.git-credentials)(\/|$)|\/\.config\/gh(\/|$)|^\/(etc|root|proc|sys|dev|run|var\/run|opt\/software-factory)(\/|$)|ci-fix-ledger|^\/var\/lib\/software-factory\/(state|metrics|secrets)/;
-const ALLOWED_AUTH = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
+const ALLOWED_AUTH = ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
+/** Nicht geheim, darf zusätzlich zum Claude-Zugang durchgereicht werden (Gateway oder Proxy) */
+const ALLOWED_EXTRA_ENV = ["ANTHROPIC_BASE_URL"] as const;
+const extraEnvArgs = (i: Common): string[] => (i.extraEnv ?? []).flatMap((n) => ["-e", n]);
 
 // Inhaber wie bei GitHub (Buchstaben, Ziffern, Bindestrich), Name ohne "." und ".."
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
@@ -101,7 +106,7 @@ export function buildDockerArgs(i: DockerArgsInput): string[] {
       ...i.limits,
       "-e", `REPO=${i.repo}`, "-e", `ISSUE=${i.issue}`, "-e", `BRANCH=${branch}`,
       "-e", `MODEL=${i.model}`, "-e", `WORKFLOW=${i.workflow}`, "-e", `PHASE=${i.phase}`, "-e", `MODE=${i.mode}`,
-      "-e", "GH_TOKEN", "-e", i.authVar,
+      "-e", "GH_TOKEN", "-e", i.authVar, ...extraEnvArgs(i),
       "-v", `${i.workDir}:/work`, ...scenarioMount,
       i.image,
     ];
@@ -112,6 +117,7 @@ export function buildDockerArgs(i: DockerArgsInput): string[] {
   need(Number.isInteger(i.uid) && i.uid >= 1000 && i.uid <= 65533, "UID muss eine feste, nicht privilegierte UID (1000 bis 65533) sein");
   need((ALLOWED_AUTH as readonly string[]).includes(i.authVar), "unerlaubter Name für den Claude-Zugang");
   need(!FORBIDDEN_ENV.some((re) => re.test(i.authVar)) || (ALLOWED_AUTH as readonly string[]).includes(i.authVar), "verbotene Umgebungsvariable");
+  need(Array.isArray(i.extraEnv ?? []) && (i.extraEnv ?? []).every((n) => (ALLOWED_EXTRA_ENV as readonly string[]).includes(n)), "unerlaubte zusätzliche Umgebungsvariable");
   need(/^[A-Za-z0-9._-]{1,120}$/.test(i.runId), "ungültige Run-Id");
   need(i.phase === "build" || i.phase === "accept", "die Kette kennt nur Bau und Abnahme");
   assertSafeMount(i.workDir, i.mountRoot, "Arbeitsverzeichnis");
@@ -130,7 +136,7 @@ export function buildDockerArgs(i: DockerArgsInput): string[] {
     "-e", `REPO=${i.repo}`, "-e", `ISSUE=${i.issue}`, "-e", `BRANCH=${branch}`,
     "-e", `MODEL=${i.model}`, "-e", `WORKFLOW=${i.workflow}`, "-e", `PHASE=${i.phase}`, "-e", `MODE=${i.mode}`,
     "-e", "GUARDED=1", "-e", "GIT_TERMINAL_PROMPT=0", "-e", "GH_PROMPT_DISABLED=1",
-    "-e", i.authVar,
+    "-e", i.authVar, ...extraEnvArgs(i),
     ...mounts,
     i.image,
   ];
@@ -152,7 +158,7 @@ export function guardedArgsViolations(args: readonly string[]): string[] {
   for (let k = 0; k < args.length; k++) {
     if (args[k] === "-e") {
       const name = String(args[k + 1]).split("=")[0];
-      const allowed = ["REPO", "ISSUE", "BRANCH", "MODEL", "WORKFLOW", "PHASE", "MODE", "GUARDED", "GIT_TERMINAL_PROMPT", "GH_PROMPT_DISABLED", ...ALLOWED_AUTH];
+      const allowed = ["REPO", "ISSUE", "BRANCH", "MODEL", "WORKFLOW", "PHASE", "MODE", "GUARDED", "GIT_TERMINAL_PROMPT", "GH_PROMPT_DISABLED", ...ALLOWED_AUTH, ...ALLOWED_EXTRA_ENV];
       if (!allowed.includes(name)) bad.push(`unerlaubte Umgebungsvariable: ${name}`);
       if (String(args[k + 1]).includes("=") && (ALLOWED_AUTH as readonly string[]).includes(name)) bad.push(`Claude-Zugang als Wert in den Argumenten: ${name}`);
     }
