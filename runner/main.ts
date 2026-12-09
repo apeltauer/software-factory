@@ -8,6 +8,12 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { resolveCiFixConfig, type CiFixRawConfig } from "./ci-fix.ts";
+import { ciReviewStep, createCiRuntime, type CiReviewDeps } from "./ci-review.ts";
+import { buildDockerArgs } from "./ci-docker.ts";
+import { createLiveRuntime } from "./ci-live.ts";
+import { createRerunRuntime } from "./ci-rerun.ts";
+import { createWire, recoverWireAtStart, type WireHost } from "./ci-wire.ts";
 
 export type Config = {
   repos: string[];
@@ -32,11 +38,13 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Automatische CI-Selbstkorrektur (Issue #71). Ohne Angabe oder mit mode "off" ändert sich nichts. Auswertung: resolveCiFixConfig in ci-fix.ts */
+  ciFix?: CiFixRawConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; guarded?: boolean };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -65,6 +73,8 @@ let CONTAINER_UID = 1001; // Nutzer im Job-Image, wird beim Start aus dem Image 
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
 let FACTORY_LOGIN = "";
 export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
+/** Nur für Tests: Der Runner liest die UID beim Start aus dem Image. Tests setzen die eigene UID, damit `chown` auch ohne Root klappt. */
+export const setContainerUid = (uid: number) => { CONTAINER_UID = uid; };
 
 function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
@@ -606,6 +616,7 @@ async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
+      guarded: info.Config.Labels["sf.guarded"] === "1", // geschützte Kette (CI-Selbstkorrektur): der Host-Pfad der Kette wertet sie aus, nie `finish`
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -685,22 +696,17 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", "-f", name]).catch(() => {});
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
-    "-e", "GH_TOKEN", ...agentEnvArgs(), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
-    await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
+  // Die Argumente baut `buildDockerArgs` (ci-docker.ts); `guarded: false` ist der bisherige Weg, Byte für Byte (T-60).
+  // Die Werte von GH_TOKEN und dem Claude-Zugang kommen aus der Umgebung, nicht aus der Kommandozeile.
+  await docker(buildDockerArgs({
+    guarded: false, name, repo, issue: issue.number, phase, mode, model: cfg.model, workflow: cfg.workflow,
+    limits: agentLimits(cfg), authVar: agentAuthVar(), extraEnv: ["ANTHROPIC_BASE_URL"], workDir: dir, scenariosDir: scen, image: await imageFor(cfg, repo),
+  }), { GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
 }
 
@@ -1012,6 +1018,46 @@ async function readParentLabels(repo: string, parent: number): Promise<string[] 
   }
 }
 
+// ---------- CI-Selbstkorrektur (Issue #71): Stufen off und dry-run ----------
+
+const ciRuntime = createCiRuntime();
+const ciRoles = (cfg: Config) => ({
+  isFactory: (c: Comment) => isFactoryComment(c),
+  isHuman: (c: Comment) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)),
+});
+const ciDeps = (cfg: Config, live?: CiReviewDeps["live"]): CiReviewDeps => ({
+  gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
+  log, now: () => Date.now(), postComment: comment, roles: ciRoles(cfg), redact,
+  knownSecrets: () => [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN, process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password]
+    .filter((v): v is string => typeof v === "string" && v.length > 0),
+  ...(live ? { live } : {}),
+});
+
+// Stufe on: Zustand der laufenden Ketten (nur im Speicher) und Verdrahtung. Bei off und dry-run wird nichts davon benutzt.
+const liveRuntime = createLiveRuntime();
+const rerunRuntime = createRerunRuntime();
+const ciWireHost = (cfg: Config): WireHost => ({
+  dataDir: cfg.dataDir, limits: agentLimits(cfg), model: cfg.model, workflow: cfg.workflow, maxReworks: cfg.maxReworks,
+  uid: CONTAINER_UID, authVar: agentAuthVar(), imageFor: (repo) => imageFor(cfg, repo),
+  ghToken: async () => (await gh(["auth", "token"])).trim(),
+  gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
+  log, redact, roles: ciRoles(cfg), postComment: comment,
+  setStage: async (repo, n, stage) => {
+    const fresh = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "labels"])) as { labels: { name: string }[] };
+    await setStage(repo, { number: n, labels: fresh.labels } as Issue, stage);
+  },
+});
+const ciWire = (cfg: Config) => createWire(ciWireHost(cfg), liveRuntime, rerunRuntime);
+/** Hat mindestens ein Repository die wirksame Stufe on? Nur dann gibt es Recovery und Kettenlogik. */
+const anyCiOn = (cfg: Config) => cfg.repos.some((r) => ciSettingsFor(cfg, r)?.mode === "on");
+/** Schalterstufe je Repository. Ohne `ciFix` in der Config (oder bei `off`) ist es `off`: dann geschieht im Folgenden nichts. */
+function ciSettingsFor(cfg: Config, repo: string) {
+  if (cfg.ciFix === undefined) return null;
+  const { settings, warnings } = resolveCiFixConfig(cfg.ciFix, repo);
+  for (const w of warnings) if (!ciRuntime.warned.has(`${repo}:${w}`)) { ciRuntime.warned.add(`${repo}:${w}`); log("ci:config-warning", { repo, warning: w }); }
+  return settings.mode === "off" ? null : settings;
+}
+
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
   // Sub-Issues von Factory-Specs (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec. Ein einzeln freigegebenes Sub-Issue unter
   // einem Elternteil ohne Factory-Label ist dagegen eine eigene Aufgabe (z. B. L9 unter einem Koordinations-Issue).
@@ -1054,6 +1100,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   }
 
   for (const issue of issues) {
+    // Läuft für dieses Issue eine geschützte Kette (nur Stufe on), gehört es ihr: der bestehende Ablauf fasst es nicht an
+    if (liveRuntime.active.has(`${repo}#${issue.number}`)) continue;
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     if (cfg.workflow === "pocock" && ["working", "accepting", "review", "question", "failed"].includes(status ?? "")) {
@@ -1070,6 +1118,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     const current = stageOf(issue)!;
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
+    // Stufe on, F-18: Ein Versuch der Kette ohne Ende (Neustart) ist verloren, nie ein Anlass für einen zweiten Start
+    if ((current === "working" || current === "accepting") && ciSettingsFor(cfg, repo)?.mode === "on") {
+      const handled = await ciWire(cfg).recoverIssue({ repo, issue: issue.number, comments: issue.comments, status: current })
+        .catch((e) => { log("ci:recover-error", { repo, issue: issue.number, error: redact(String(e)).slice(0, 200) }); return true; }); // fail-closed: nicht anfassen
+      if (handled) continue;
+    }
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -1095,7 +1149,15 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
-    if (!phase) continue;
+    if (!phase) {
+      // Nichts für den bestehenden Ablauf zu tun: Bei Stufe dry-run die CI beobachten. Bei off läuft hier keine Zeile mehr.
+      const ci = current === "review" ? ciSettingsFor(cfg, repo) : null;
+      if (ci) {
+        const r = await ciReviewStep(ciDeps(cfg, ci.mode === "on" ? ciWire(cfg).live : undefined), ciRuntime, { repo, issue, settings: ci, slotFree: slots.free > 0 });
+        if (r.outcome === "decided" && r.started) slots.free--; // die Kette belegt ab jetzt Plätze (laufende Container zählt der nächste Durchlauf)
+      }
+      continue;
+    }
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
@@ -1121,6 +1183,7 @@ async function tick(cfg: Config) {
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
   for (const c of containers) {
     try {
+      if (c.guarded) continue; // Container der geschützten Kette: Auswertung, Zeitlimit (45 min) und Aufräumen macht ihre Host-Pipeline
       if (!c.running) { await finish(cfg, c); continue; }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
@@ -1159,6 +1222,8 @@ async function main() {
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
+  // Stufe on: Nach einem Neustart gibt es keine laufende Kette. Container, offene Reservierungen und Job-Verzeichnisse aufräumen.
+  if (anyCiOn(cfg)) await recoverWireAtStart(ciWireHost(cfg)).catch((e) => log("ci:recover-error", { what: "start", error: redact(String(e)).slice(0, 200) }));
   await initBoard(cfg);
   log("runner:started", {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],

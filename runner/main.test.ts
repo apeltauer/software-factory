@@ -745,7 +745,7 @@ test("Agent-Container bekommen genau ein Zugangsdatum plus ANTHROPIC_BASE_URL", 
   assert.deepEqual(names({ CLAUDE_CODE_OAUTH_TOKEN: "b", ANTHROPIC_API_KEY: "c" }), ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"]);
   assert.deepEqual(names({ ANTHROPIC_API_KEY: "c" }), ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]);
   // nie mehr als ein Zugangsdatum
-  for (const env of [{}, { ANTHROPIC_AUTH_TOKEN: "a", ANTHROPIC_API_KEY: "c" }, { CLAUDE_CODE_OAUTH_TOKEN: "b" }]) {
+  for (const env of [{}, { ANTHROPIC_AUTH_TOKEN: "a", ANTHROPIC_API_KEY: "c" }, { CLAUDE_CODE_OAUTH_TOKEN: "b" }] as Record<string, string>[]) {
     assert.equal(names(env).filter((n) => n !== "ANTHROPIC_BASE_URL").length, 1);
   }
 });
