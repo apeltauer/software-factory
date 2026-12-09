@@ -11,6 +11,9 @@ import { join } from "node:path";
 import { resolveCiFixConfig, type CiFixRawConfig } from "./ci-fix.ts";
 import { ciReviewStep, createCiRuntime, type CiReviewDeps } from "./ci-review.ts";
 import { buildDockerArgs } from "./ci-docker.ts";
+import { createLiveRuntime } from "./ci-live.ts";
+import { createRerunRuntime } from "./ci-rerun.ts";
+import { createWire, recoverWireAtStart, type WireHost } from "./ci-wire.ts";
 
 export type Config = {
   repos: string[];
@@ -41,7 +44,7 @@ export type Config = {
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; guarded?: boolean };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -613,6 +616,7 @@ async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
+      guarded: info.Config.Labels["sf.guarded"] === "1", // geschützte Kette (CI-Selbstkorrektur): der Host-Pfad der Kette wertet sie aus, nie `finish`
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -983,12 +987,31 @@ const ciRoles = (cfg: Config) => ({
   isFactory: (c: Comment) => isFactoryComment(c),
   isHuman: (c: Comment) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)),
 });
-const ciDeps = (cfg: Config): CiReviewDeps => ({
+const ciDeps = (cfg: Config, live?: CiReviewDeps["live"]): CiReviewDeps => ({
   gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
   log, now: () => Date.now(), postComment: comment, roles: ciRoles(cfg), redact,
-  knownSecrets: () => [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password]
+  knownSecrets: () => [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN, process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password]
     .filter((v): v is string => typeof v === "string" && v.length > 0),
+  ...(live ? { live } : {}),
 });
+
+// Stufe on: Zustand der laufenden Ketten (nur im Speicher) und Verdrahtung. Bei off und dry-run wird nichts davon benutzt.
+const liveRuntime = createLiveRuntime();
+const rerunRuntime = createRerunRuntime();
+const ciWireHost = (cfg: Config): WireHost => ({
+  dataDir: cfg.dataDir, limits: agentLimits(cfg), model: cfg.model, workflow: cfg.workflow, maxReworks: cfg.maxReworks,
+  uid: CONTAINER_UID, authVar: agentAuthVar(), imageFor: (repo) => imageFor(cfg, repo),
+  ghToken: async () => (await gh(["auth", "token"])).trim(),
+  gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
+  log, redact, roles: ciRoles(cfg), postComment: comment,
+  setStage: async (repo, n, stage) => {
+    const fresh = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "labels"])) as { labels: { name: string }[] };
+    await setStage(repo, { number: n, labels: fresh.labels } as Issue, stage);
+  },
+});
+const ciWire = (cfg: Config) => createWire(ciWireHost(cfg), liveRuntime, rerunRuntime);
+/** Hat mindestens ein Repository die wirksame Stufe on? Nur dann gibt es Recovery und Kettenlogik. */
+const anyCiOn = (cfg: Config) => cfg.repos.some((r) => ciSettingsFor(cfg, r)?.mode === "on");
 /** Schalterstufe je Repository. Ohne `ciFix` in der Config (oder bei `off`) ist es `off`: dann geschieht im Folgenden nichts. */
 function ciSettingsFor(cfg: Config, repo: string) {
   if (cfg.ciFix === undefined) return null;
@@ -1039,6 +1062,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   }
 
   for (const issue of issues) {
+    // Läuft für dieses Issue eine geschützte Kette (nur Stufe on), gehört es ihr: der bestehende Ablauf fasst es nicht an
+    if (liveRuntime.active.has(`${repo}#${issue.number}`)) continue;
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     if (cfg.workflow === "pocock" && ["working", "accepting", "review", "question", "failed"].includes(status ?? "")) {
@@ -1055,6 +1080,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     const current = stageOf(issue)!;
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
+    // Stufe on, F-18: Ein Versuch der Kette ohne Ende (Neustart) ist verloren, nie ein Anlass für einen zweiten Start
+    if ((current === "working" || current === "accepting") && ciSettingsFor(cfg, repo)?.mode === "on") {
+      const handled = await ciWire(cfg).recoverIssue({ repo, issue: issue.number, comments: issue.comments, status: current })
+        .catch((e) => { log("ci:recover-error", { repo, issue: issue.number, error: redact(String(e)).slice(0, 200) }); return true; }); // fail-closed: nicht anfassen
+      if (handled) continue;
+    }
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -1083,7 +1114,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (!phase) {
       // Nichts für den bestehenden Ablauf zu tun: Bei Stufe dry-run die CI beobachten. Bei off läuft hier keine Zeile mehr.
       const ci = current === "review" ? ciSettingsFor(cfg, repo) : null;
-      if (ci) await ciReviewStep(ciDeps(cfg), ciRuntime, { repo, issue, settings: ci, slotFree: slots.free > 0 });
+      if (ci) {
+        const r = await ciReviewStep(ciDeps(cfg, ci.mode === "on" ? ciWire(cfg).live : undefined), ciRuntime, { repo, issue, settings: ci, slotFree: slots.free > 0 });
+        if (r.outcome === "decided" && r.started) slots.free--; // die Kette belegt ab jetzt Plätze (laufende Container zählt der nächste Durchlauf)
+      }
       continue;
     }
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
@@ -1111,6 +1145,7 @@ async function tick(cfg: Config) {
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
   for (const c of containers) {
     try {
+      if (c.guarded) continue; // Container der geschützten Kette: Auswertung, Zeitlimit (45 min) und Aufräumen macht ihre Host-Pipeline
       if (!c.running) { await finish(cfg, c); continue; }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
@@ -1149,6 +1184,8 @@ async function main() {
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
+  // Stufe on: Nach einem Neustart gibt es keine laufende Kette. Container, offene Reservierungen und Job-Verzeichnisse aufräumen.
+  if (anyCiOn(cfg)) await recoverWireAtStart(ciWireHost(cfg)).catch((e) => log("ci:recover-error", { what: "start", error: redact(String(e)).slice(0, 200) }));
   await initBoard(cfg);
   log("runner:started", {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],

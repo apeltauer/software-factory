@@ -75,6 +75,20 @@ test("T-62 der Runner kennt die neuen Module nur über importierte, reine Pfade 
   assert.ok(!main.includes("requestCiRerun"));
   assert.ok(!main.includes("reserveRun"));
   assert.ok(!/guarded:\s*true/.test(main), "kein Start eines geschützten Containers in diesem Stand");
-  // Arbeitspaket 7: die geschützte Kette ist als Modul vorhanden, aber nicht in den Runner eingehängt
-  for (const name of ["ci-chain", "runGuardedChain", "ci-bundle", "ci-prepush", "pushFastForward", "verifyBundle"]) assert.ok(!main.includes(name), `main.ts darf ${name} noch nicht kennen`);
+  // Die geschützte Kette erreicht main.ts nur über ci-wire.ts (Arbeitspaket 8), nie direkt
+  for (const name of ["ci-chain", "runGuardedChain", "ci-bundle", "ci-prepush", "pushFastForward", "verifyBundle"]) assert.ok(!main.includes(name), `main.ts darf ${name} nicht direkt kennen (nur über ci-wire.ts)`);
+});
+
+test("T-62b Arbeitspaket 8: die Stufe on ist nur über den Schalter erreichbar, geschützte Container gehen nie durch finish", () => {
+  const main = read("runner/main.ts");
+  // Die Verdrahtung wird nur bei wirksamer Stufe on gebaut; bei off und dry-run entsteht sie nie
+  assert.equal((main.match(/ciWire\(cfg\)/g) ?? []).length, 2, "Review-Schritt und Recovery je Issue (beide nur bei on)");
+  assert.ok(main.includes('ci.mode === "on" ? ciWire(cfg).live : undefined'));
+  assert.ok(main.includes('ciSettingsFor(cfg, repo)?.mode === "on"'), "Recovery je Issue nur bei on");
+  assert.ok(main.includes("if (anyCiOn(cfg)) await recoverWireAtStart("), "Start-Recovery nur bei on");
+  assert.ok(main.includes("if (c.guarded) continue;"), "geschützte Container wertet die Host-Pipeline der Kette aus, nie finish");
+  assert.ok(main.includes("liveRuntime.active.has("), "ein Issue mit laufender Kette fasst der bestehende Ablauf nicht an");
+  assert.ok(!/guarded:\s*true/.test(main));
+  const wire = read("runner/ci-wire.ts").replace(/\/\/.*$/gm, "");
+  assert.ok(!/GH_TOKEN/.test(wire), "ci-wire.ts reicht GH_TOKEN nie an einen Container");
 });

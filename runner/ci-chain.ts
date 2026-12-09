@@ -439,7 +439,8 @@ export async function runGuardedChain(deps: ChainDeps, cfg: ChainConfig, req: { 
       const b = await guardedRun(c, { phase: "build", mode, base, taskText });
       if (b.phase !== "build") throw new Abort("check", "internal", "unerwartetes Ergebnis");
       known = b.pushedHead; pushed = b.pushedHead;
-      const a = await guardedRun(c, { phase: "accept", mode: "accept", base: known, taskText: "" });
+      const a = await guardedRun(c, { phase: "accept", mode: "accept", base: known, taskText: `Unabhängige Abnahme der CI-Korrektur (Issue #${deps.issue}). Der Auftrag der Korrektur war:
+${req.taskText}` });
       if (a.phase !== "accept") throw new Abort("check", "internal", "unerwartetes Ergebnis");
       if (a.verdict === "accepted" || a.verdict === "unresolved") return { kind: "done", verdict: a.verdict, head: known, reworks, runs };
       // rework

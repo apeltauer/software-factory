@@ -12,7 +12,7 @@
 //    nur `notice(dry:…)`);
 //  - bei `off` (und bei `on`, das erst ein späteres Paket umsetzt) wird nichts gelesen und nichts geschrieben.
 
-import { decideCiAction, type CiAction, type CiDecisionInput, type CiFixSettings, type CiState } from "./ci-fix.ts";
+import { decideCiAction, type CiAction, type CiDecisionInput, type CiFixSettings, type CiNoticeKind, type CiState } from "./ci-fix.ts";
 import { prepareCiLogs, type CiJobLog, type PreparedCiLogs } from "./ci-logs.ts";
 import {
   chainEndHumanOpen, deriveCiMarkerState, formatCiMarker, type CiComment, type CiDryAction, type CiMarkerState, type CommentRoles,
@@ -41,6 +41,19 @@ export type CiReviewDeps = {
   knownSecrets: () => readonly string[];
   /** `redact` des Runners */
   redact: (text: string) => string;
+  /** Nur für die Stufe `on` (ci-live.ts). Ohne diese Abhängigkeit bleibt `on` ohne Wirkung (`not-implemented`). */
+  live?: CiLive;
+};
+
+/** Die Aktionen der Stufe `on`, die `ci-live.ts` ausführt. Schmaler Typ, damit `ci-review.ts` nichts von Docker oder Git weiß. */
+export type CiLive = {
+  /** Läuft für dieses Issue gerade eine geschützte Kette in diesem Prozess? */
+  active(repo: string, issue: number): boolean;
+  /** Rest laut Ledger (L-10). Wirft, wenn das Ledger nicht lesbar ist (fail-closed). */
+  restBudgetUsd(repo: string, issue: number, settings: CiFixSettings): number;
+  rerun(req: { repo: string; issue: number; head: string; runId: string }): Promise<{ outcome: string }>;
+  notice(req: { repo: string; issue: number; head: string; kind: CiNoticeKind | "apiwarn"; settings: CiFixSettings }): Promise<{ posted: boolean; reason?: string }>;
+  startFix(req: { repo: string; issue: number; pr: PrInfo; logs: PreparedCiLogs; settings: CiFixSettings }): Promise<{ started: boolean; reason?: string }>;
 };
 
 /** Flüchtiger Zustand im Speicher des Runners (F-16, F-11). Ein Neustart setzt ihn zurück; Dauerhaftes steht in Markern. */
@@ -72,7 +85,9 @@ export type CiReviewOutcome =
   | { outcome: "blocked" }
   | { outcome: "no-pr"; reason: string }
   | { outcome: "unknown"; reason: string }
-  | { outcome: "decided"; action: CiAction; ci: CiState; head: string; notice?: "posted" | "skipped"; skipReason?: string };
+  | { outcome: "decided"; action: CiAction; ci: CiState; head: string; notice?: "posted" | "skipped"; skipReason?: string;
+      /** Stufe on: eine geschützte Kette wurde gestartet (der Aufrufer belegt einen Platz) bzw. der Rerun-Ausgang */
+      started?: boolean; rerun?: string };
 
 // ---------- Hilfen ----------
 
@@ -197,7 +212,8 @@ export async function ciReviewStep(deps: CiReviewDeps, rt: CiRuntime, input: CiR
   const { repo, issue, settings } = input;
   // 1. Schalter: bei off wird nichts gelesen und nichts geschrieben (F-01). `on` setzt ein späteres Paket um.
   if (settings.mode === "off") return { outcome: "off" };
-  if (settings.mode !== "dry-run") {
+  const isOn = settings.mode === "on";
+  if (settings.mode !== "dry-run" && !(isOn && deps.live)) {
     const key = `${repo}:on-not-implemented`;
     if (!rt.warned.has(key)) { rt.warned.add(key); deps.log("ci:mode-not-implemented", { repo, mode: settings.mode, hint: "Stufe on ist noch nicht umgesetzt, es geschieht nichts" }); }
     return { outcome: "not-implemented", mode: settings.mode };
@@ -252,13 +268,13 @@ export async function ciReviewStep(deps: CiReviewDeps, rt: CiRuntime, input: CiR
 
     const base: CiDecisionInput = {
       mode: settings.mode, paramsValid: settings.paramsValid, status: "review", pr: { draft: pr.draft },
-      humanCommentOpen: false, containerRunning: false, slotFree: input.slotFree,
+      humanCommentOpen: false, containerRunning: isOn ? deps.live!.active(repo, issue.number) : false, slotFree: input.slotFree,
       ci, ciWaitedMinutes: waitedMinutes, waitNoticeSent: ms.waitNoticeSent, readyNoticeSent: ms.readyNoticeSent,
       acceptancePassedForHead: ms.acceptancePassedForHead, blockedByMarker: ms.blockedByMarker,
       rerunDoneForHead: ms.rerunDoneForHead, rerunInFlight,
       attemptsInCycle: ms.attemptsInCycle, attemptsInIssue: ms.attemptsInIssue,
-      // Ein Ledger gibt es noch nicht (späteres Paket): Es ist nichts gebucht, also gilt das volle Task-Budget als Rest.
-      restBudgetUsd: settings.issueBudgetUsd,
+      // dry-run: Es wird nichts gebucht, also gilt das volle Task-Budget als Rest. on: Rest laut Ledger (wirft bei unlesbarem Ledger → unknown).
+      restBudgetUsd: isOn ? deps.live!.restBudgetUsd(repo, issue.number, settings) : settings.issueBudgetUsd,
       logsAvailable: true, dryNoticesSent: ms.dryNoticesSent,
       limits: {
         maxAttemptsPerCycle: settings.maxAttemptsPerCycle, maxAttemptsPerIssue: settings.maxAttemptsPerIssue,
@@ -269,7 +285,7 @@ export async function ciReviewStep(deps: CiReviewDeps, rt: CiRuntime, input: CiR
     // 8. Entscheidung. Logs werden nur geholt, wenn die Entscheidung sie braucht (Zeile 14): erst optimistisch entscheiden.
     let action = decideCiAction(base);
     let logs: PreparedCiLogs | undefined;
-    if (action.action === "notice" && action.kind === "dry:start-ci-fix") {
+    if ((action.action === "notice" && action.kind === "dry:start-ci-fix") || (isOn && action.action === "start-ci-fix")) {
       const parsed = parseActionsUrl(check.run?.detailsUrl);
       if (!parsed || `${parsed.owner}/${parsed.repo}`.toLowerCase() !== repo.toLowerCase()) {
         logs = undefined;
@@ -289,11 +305,15 @@ export async function ciReviewStep(deps: CiReviewDeps, rt: CiRuntime, input: CiR
     });
 
     if (action.action === "unknown") {
-      countFailure(deps, rt, key, repo, issue.number, action.reason, ms);
+      countFailure(deps, rt, key, repo, issue.number, action.reason, ms, settings);
       return { outcome: "unknown", reason: action.reason };
     }
     if (action.action === "notice") {
       const dry = DRY_KEY[action.kind];
+      if (!dry && isOn) {
+        const r = await deps.live!.notice({ repo, issue: issue.number, head, kind: action.kind, settings });
+        return { outcome: "decided", action, ci, head, notice: r.posted ? "posted" : "skipped", skipReason: r.reason };
+      }
       if (!dry) {
         // waiting, ready, exhausted:*: Hinweise der Stufe on. Im Dry-Run nur ins Log (T-03).
         logOnChange(deps, rt, `${key}:notice`, `${head}|${action.kind}`, "ci:notice-suppressed", { repo, issue: issue.number, kind: action.kind, head, mode: "dry-run" });
@@ -302,13 +322,24 @@ export async function ciReviewStep(deps: CiReviewDeps, rt: CiRuntime, input: CiR
       const result = await postDryNotice(deps, rt, { repo, issue: issue.number, head, dry, settings, state: ms, logs });
       return { outcome: "decided", action, ci, head, notice: result.posted ? "posted" : "skipped", skipReason: result.reason };
     }
+    if (isOn && action.action === "rerun") {
+      const parsed = parseActionsUrl(check.run?.detailsUrl);
+      if (!parsed || `${parsed.owner}/${parsed.repo}`.toLowerCase() !== repo.toLowerCase()) return { outcome: "unknown", reason: "Workflow-Lauf von ci-required nicht bestimmbar" };
+      const r = await deps.live!.rerun({ repo, issue: issue.number, head, runId: parsed.runId });
+      return { outcome: "decided", action, ci, head, rerun: r.outcome };
+    }
+    if (isOn && action.action === "start-ci-fix") {
+      if (!logs?.logsAvailable) return { outcome: "unknown", reason: "Logs der fehlgeschlagenen Jobs nicht abrufbar" };
+      const r = await deps.live!.startFix({ repo, issue: issue.number, pr, logs, settings });
+      return { outcome: "decided", action, ci, head, started: r.started, ...(r.started ? {} : { skipReason: r.reason }) };
+    }
     if (action.action === "rerun" || action.action === "start-ci-fix") {
       // Im Dry-Run unerreichbar (F-15). Fail-closed: nichts tun und laut melden.
       deps.log("ci:invariant", { repo, issue: issue.number, problem: `Aktion ${action.action} im Dry-Run, wird nicht ausgeführt` });
     }
     return { outcome: "decided", action, ci, head };
   } catch (e) {
-    return await handleError(deps, rt, key, repo, issue.number, e);
+    return await handleError(deps, rt, key, repo, issue.number, e, settings);
   }
 }
 
@@ -320,24 +351,29 @@ export function isHumanCommentOpen(comments: readonly CiComment[], roles: Commen
   return chainEndHumanOpen(comments, roles);
 }
 
-function countFailure(deps: CiReviewDeps, rt: CiRuntime, key: string, repo: string, n: number, reason: string, ms: CiMarkerState | null) {
+function countFailure(deps: CiReviewDeps, rt: CiRuntime, key: string, repo: string, n: number, reason: string, ms: CiMarkerState | null, settings?: CiFixSettings) {
   const streak = (rt.failStreak.get(key) ?? 0) + 1;
   rt.failStreak.set(key, streak);
   deps.log("ci:unknown", { repo, issue: n, reason: deps.redact(reason).slice(0, 300), consecutive: streak });
   if (streak === CI_APIWARN_AFTER_TICKS && (ms?.apiwarnsInCycle ?? 0) === 0) {
+    if (deps.live && settings?.mode === "on") {
+      // Stufe on: der Hinweis `apiwarn` (F-11), einmal je Zyklus; ein Fehler dabei wird nur geloggt
+      void deps.live.notice({ repo, issue: n, head: "", kind: "apiwarn", settings }).catch((e) => deps.log("ci:apiwarn-error", { repo, issue: n, error: deps.redact(String(e)).slice(0, 200) }));
+      return;
+    }
     // Im Dry-Run nur ins Log; der Kommentar `apiwarn` gehört zur Stufe on (T-03).
     deps.log("ci:apiwarn-suppressed", { repo, issue: n, consecutive: streak, mode: "dry-run" });
   }
 }
 
-async function handleError(deps: CiReviewDeps, rt: CiRuntime, key: string, repo: string, n: number, e: unknown): Promise<CiReviewOutcome> {
+async function handleError(deps: CiReviewDeps, rt: CiRuntime, key: string, repo: string, n: number, e: unknown, settings?: CiFixSettings): Promise<CiReviewOutcome> {
   const reason = e instanceof CiUnknown ? e.message : String(e);
   if (isRateLimitError(e)) {
     const until = await pauseOnRateLimit(deps, rt, repo);
-    countFailure(deps, rt, key, repo, n, "Rate-Limit", null);
+    countFailure(deps, rt, key, repo, n, "Rate-Limit", null, settings);
     return { outcome: "paused", until };
   }
-  countFailure(deps, rt, key, repo, n, reason, null);
+  countFailure(deps, rt, key, repo, n, reason, null, settings);
   return { outcome: "unknown", reason };
 }
 

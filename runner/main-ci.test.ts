@@ -32,6 +32,8 @@ type World = {
   openPrs: Record<number, any[]>;
   checkRuns: any;
   runningContainer?: { issue: number };
+  /** Beendeter Container der geschützten Kette (Label sf.guarded=1) */
+  guardedExited?: { issue: number };
   calls: Call[];
   console: string[];
   seen: number;
@@ -57,11 +59,12 @@ function install(w: World, repo: string) {
       let code = 0;
       let err = "";
       const joined = cmd.join(" ");
-      if (bin === "docker" && a === "ps" && joined.includes("label=software-factory=1")) out = w.runningContainer ? "sf-x-y-4\n" : "";
+      if (bin === "docker" && a === "ps" && joined.includes("label=software-factory=1")) out = w.runningContainer || w.guardedExited ? "sf-x-y-4\n" : "";
       else if (bin === "docker" && a === "ps") out = "";
       else if (bin === "docker" && a === "inspect") {
-        out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String(w.runningContainer?.issue), "sf.phase": "build", "sf.mode": "new" } },
-          State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]);
+        const g = !w.runningContainer && !!w.guardedExited;
+        out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String((w.runningContainer ?? w.guardedExited)?.issue), "sf.phase": "build", "sf.mode": g ? "ci-fix" : "new", ...(g ? { "sf.guarded": "1" } : {}) } },
+          State: { Running: !g, StartedAt: new Date().toISOString(), FinishedAt: g ? new Date().toISOString() : "", ExitCode: 0 } }]);
       }
       else if (bin === "gh" && a === "issue" && b === "list") out = cmd.includes("closed") ? "[]" : JSON.stringify(w.issues);
       else if (bin === "gh" && a === "pr" && b === "list") {
@@ -178,10 +181,18 @@ test("off: ungültige Konfiguration führt nie zu CI-Abfragen (Stufe on ohne Pfl
   assert.deepEqual(r2.calls, baseline.calls);
 });
 
-test("on (mit gültigen Pflichtparametern) ist in diesem Paket wirkungslos: dieselbe Abfragefolge wie off", async () => {
+test("on (mit gültigen Pflichtparametern) ist wirksam: bei rotem CI beginnt nur der Rerun-Pfad, nie ein Container, nie ein Schreibzugriff ohne vollständige Prüfung", async () => {
   const baseline = await runTick(scenario(), undefined);
-  const r = await runTick(scenario(), { mode: "on", minRunBudgetUsd: 10, maxBundleBytes: 1000, maxCommitsPerAttempt: 3 });
-  assert.deepEqual(r.calls, baseline.calls);
+  const w = scenario();
+  const r = await runTick(w, { mode: "on", minRunBudgetUsd: 10, maxBundleBytes: 1000, maxCommitsPerAttempt: 3 });
+  let i = 0;
+  for (const c of r.calls) if (c === baseline.calls[i]) i++;
+  assert.equal(i, baseline.calls.length, "alle bisherigen Aufrufe unverändert und in Reihenfolge");
+  assert.ok(r.calls.some((c) => /check-runs/.test(c)), "die CI wird ausgewertet");
+  // Der Workflow-Lauf ist im Test nicht abrufbar: Der Rerun-Pfad bricht fail-closed ab, ohne Marker, ohne Rerun, ohne Start
+  assert.ok(!r.calls.some((c) => /^docker run/.test(c)), "kein Container");
+  assert.ok(!r.calls.some((c) => /^gh run rerun/.test(c)), "kein Rerun ohne vollständige Prüfung");
+  assert.equal(w.calls.filter((c) => c.cmd[1] === "issue" && c.cmd[2] === "comment").length, 0, "kein Kommentar ohne vollständige Prüfung");
 });
 
 test("dry-run: zur bisherigen Abfragefolge kommt nur Lesendes dazu, ein Kommentar, kein Start, keine Zustandsänderung", async () => {
@@ -325,4 +336,39 @@ test("T-60 der Start-Pfad ruft docker run mit den bisherigen Argumenten auf (lä
   assert.ok(!args.includes("--cap-drop") && !args.includes("--user") && !args.includes("--security-opt"), "der alte Pfad ist nicht gehärtet und nicht verändert");
   assert.ok(args.includes("GUARDED=1") === false);
   assert.ok(args.includes("<data>/jobs/<repo__>__1:/work"));
+});
+
+// ---------- Arbeitspaket 8: geschützte Container und Recovery im echten Tick ----------
+
+const FIX = (n: number, sha: string) => ["review:notice -->", "<!-- software-factory-ci:fix:" + n + ":" + sha + " -->", "start"].join("\n");
+const ON = { mode: "on", minRunBudgetUsd: 10, maxBundleBytes: 1000, maxCommitsPerAttempt: 3 };
+
+test("Ein beendeter Container der geschützten Kette geht nie durch finish (kein docker rm, kein Kommentar, kein Label)", async () => {
+  const w = scenario();
+  w.runningContainer = undefined;
+  w.guardedExited = { issue: 4 };
+  w.issues[3] = issue(4, "review", [botComment("review:accept -->\nAbnahme", 4)]);
+  const r = await runTick(w, undefined);
+  assert.ok(!r.calls.some((c) => /^docker (rm|kill)/.test(c)), r.calls.join("\n"));
+  assert.equal(w.calls.filter((c) => c.cmd[1] === "issue" && (c.cmd[2] === "comment" || c.cmd[2] === "edit")).length, 0);
+});
+
+test("Recovery im Tick (on): Versuch der Kette ohne Ende im Status working → aborted:lost und review, kein docker run", async () => {
+  const w = scenario();
+  w.runningContainer = undefined;
+  w.issues[3] = issue(4, "working", [botComment("review:accept -->\nAbnahme", 3), botComment(FIX(1, H), 4)]);
+  const r = await runTick(w, ON);
+  assert.ok(!r.calls.some((c) => /^docker run/.test(c)), "kein Start, auch kein Neustart des Versuchs");
+  const comments = w.calls.filter((c) => c.cmd[1] === "issue" && c.cmd[2] === "comment");
+  assert.equal(comments.length, 1);
+  assert.ok(comments[0].stdin.includes("<!-- software-factory-ci:aborted:lost:" + H + " -->"));
+  assert.ok(w.calls.some((c) => c.cmd[1] === "issue" && c.cmd[2] === "edit" && c.cmd.includes("factory:review")));
+});
+
+test("Recovery im Tick: ohne Stufe on bleibt ein working-Issue mit altem fix-Marker beim bisherigen Ablauf (kein CI-Kommentar)", async () => {
+  const w = scenario();
+  w.runningContainer = undefined;
+  w.issues[3] = issue(4, "working", [botComment("review:accept -->\nAbnahme", 3), botComment(FIX(1, H), 4)]);
+  await runTick(w, undefined);
+  assert.ok(!w.calls.some((c) => c.stdin.includes("software-factory-ci:aborted:lost")));
 });
