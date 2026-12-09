@@ -142,14 +142,16 @@ async function fetchFailedJobLogs(deps: CiReviewDeps, repo: string, runId: strin
   const raw = parseJson(await deps.gh(["api", `repos/${repo}/actions/runs/${runId}/jobs?per_page=100&filter=latest`]), "Jobs");
   if (!isObj(raw) || !Array.isArray(raw.jobs)) throw new CiUnknown("Jobs: Antwort ohne Liste");
   if (typeof raw.total_count === "number" && raw.total_count > raw.jobs.length) throw new CiUnknown("Jobs: Liste unvollständig");
-  const failed = raw.jobs
-    .filter((j): j is Record<string, unknown> => isObj(j) && (j.conclusion === "failure" || j.conclusion === "timed_out") && typeof j.name === "string" && j.name !== CI_REQUIRED_CHECK)
-    .filter((j) => typeof j.id === "number" && Number.isInteger(j.id) && j.id > 0)
-    .slice(0, settings.logMaxJobs);
+ const failedCandidates = raw.jobs
+ .filter((j): j is Record<string, unknown> => isObj(j) && (j.conclusion === "failure" || j.conclusion === "timed_out") && typeof j.name === "string")
+ .filter((j) => typeof j.id === "number" && Number.isInteger(j.id) && j.id > 0);
+ const individualFailures = failedCandidates.filter((j) => j.name !== CI_REQUIRED_CHECK);
+ const failed = (individualFailures.length > 0 ? individualFailures : failedCandidates)
+ .slice(0, settings.logMaxJobs);
   const jobs: CiJobLog[] = [];
   for (const j of failed) {
     let log: string | null = null;
-    try { log = await deps.gh(["api", `repos/${repo}/actions/jobs/${j.id}/logs`]); }
+    try { log = await deps.gh(["api", "--allow-escape-sequences", `repos/${repo}/actions/jobs/${j.id}/logs`]); }
     catch (e) {
       if (isRateLimitError(e)) throw e;
       deps.log("ci:log-fetch-failed", { repo, run: runId, job: j.id, error: deps.redact(String(e)).slice(0, 300) });

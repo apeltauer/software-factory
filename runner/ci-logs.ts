@@ -198,7 +198,9 @@ export function prepareCiLogs(jobs: readonly CiJobLog[], options: CiLogOptions =
   if (![maxJobs, maxLines, maxBytes, before, after, maxChars].every(validPos)) return none("ungültige Grenzen");
   if (!Array.isArray(jobs)) return none("Jobliste ungültig");
 
-  const failed = jobs.filter((j) => j && typeof j.name === "string" && (j.conclusion === "failure" || j.conclusion === "timed_out") && j.name !== CI_AGGREGATE_JOB);
+ const failedCandidates = jobs.filter((j) => j && typeof j.name === "string" && (j.conclusion === "failure" || j.conclusion === "timed_out"));
+ const individualFailures = failedCandidates.filter((j) => j.name !== CI_AGGREGATE_JOB);
+ const failed = individualFailures.length > 0 ? individualFailures : failedCandidates;
   if (failed.length === 0) return none("kein fehlgeschlagener Job");
   const picked = failed.slice(0, maxJobs);
   const omittedJobs = failed.length - picked.length;
