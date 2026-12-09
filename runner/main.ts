@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import { resolveCiFixConfig, type CiFixRawConfig } from "./ci-fix.ts";
 import { ciReviewStep, createCiRuntime, type CiReviewDeps } from "./ci-review.ts";
+import { buildDockerArgs } from "./ci-docker.ts";
 
 export type Config = {
   repos: string[];
@@ -382,23 +383,18 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
   const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
-    "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
-    await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
+  // Die Argumente baut `buildDockerArgs` (ci-docker.ts); `guarded: false` ist der bisherige Weg, Byte für Byte (T-60).
+  // Die Werte von GH_TOKEN und dem Claude-Zugang kommen aus der Umgebung, nicht aus der Kommandozeile.
+  await docker(buildDockerArgs({
+    guarded: false, name, repo, issue: issue.number, phase, mode, model: cfg.model, workflow: cfg.workflow,
+    limits: agentLimits(cfg), authVar, workDir: dir, scenariosDir: scen, image: await imageFor(cfg, repo),
+  }), { GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
 }
 

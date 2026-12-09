@@ -83,17 +83,17 @@ export function isRateLimitError(e: unknown): boolean {
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-function parseJson(text: string, what: string): unknown {
+export function parseJson(text: string, what: string): unknown {
   try { return JSON.parse(text); } catch { throw new Error(`${what}: Antwort ist kein JSON`); }
 }
 
 /** Ein ungelesener oder unlesbarer Zustand: wird als `unknown` behandelt (F-11), nie als rot oder grün. */
-class CiUnknown extends Error {}
+export class CiUnknown extends Error {}
 
-type PrInfo = { number: number; url: string; draft: boolean; head: string };
+export type PrInfo = { number: number; url: string; draft: boolean; head: string };
 
 /** Offener PR mit Head-Branch `factory/<n>`. `null`, wenn es keinen offenen gibt. */
-async function fetchOpenPr(deps: CiReviewDeps, repo: string, n: number): Promise<PrInfo | null> {
+export async function fetchOpenPr(deps: Pick<CiReviewDeps, "gh">, repo: string, n: number): Promise<PrInfo | null> {
   const raw = parseJson(await deps.gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", "open",
     "--json", "number,url,isDraft,headRefOid,headRefName,state"]), "PR-Liste");
   if (!Array.isArray(raw)) throw new CiUnknown("PR-Liste ist keine Liste");
@@ -108,7 +108,7 @@ async function fetchOpenPr(deps: CiReviewDeps, repo: string, n: number): Promise
   return { number: p.number, url: p.url, draft: p.isDraft, head: p.headRefOid };
 }
 
-async function fetchCheckRuns(deps: CiReviewDeps, repo: string, head: string) {
+export async function fetchCheckRuns(deps: CiReviewDeps, repo: string, head: string) {
   const raw = parseJson(await deps.gh(["api", `repos/${repo}/commits/${head}/check-runs?per_page=100`]), "Check-Runs");
   if (!isObj(raw) || !Array.isArray(raw.check_runs)) throw new CiUnknown("Check-Runs: Antwort ohne Liste");
   // Mehr Einträge als geliefert: die Liste ist unvollständig, der neueste Lauf wäre nicht sicher bestimmbar
@@ -128,7 +128,7 @@ async function fetchFailedJobLogs(deps: CiReviewDeps, repo: string, runId: strin
   if (!isObj(raw) || !Array.isArray(raw.jobs)) throw new CiUnknown("Jobs: Antwort ohne Liste");
   if (typeof raw.total_count === "number" && raw.total_count > raw.jobs.length) throw new CiUnknown("Jobs: Liste unvollständig");
   const failed = raw.jobs
-    .filter((j): j is Record<string, unknown> => isObj(j) && j.conclusion === "failure" && typeof j.name === "string" && j.name !== CI_REQUIRED_CHECK)
+    .filter((j): j is Record<string, unknown> => isObj(j) && (j.conclusion === "failure" || j.conclusion === "timed_out") && typeof j.name === "string" && j.name !== CI_REQUIRED_CHECK)
     .filter((j) => typeof j.id === "number" && Number.isInteger(j.id) && j.id > 0)
     .slice(0, settings.logMaxJobs);
   const jobs: CiJobLog[] = [];
@@ -139,7 +139,7 @@ async function fetchFailedJobLogs(deps: CiReviewDeps, repo: string, runId: strin
       if (isRateLimitError(e)) throw e;
       deps.log("ci:log-fetch-failed", { repo, run: runId, job: j.id, error: deps.redact(String(e)).slice(0, 300) });
     }
-    jobs.push({ name: String(j.name), conclusion: "failure", log });
+    jobs.push({ name: String(j.name), conclusion: String(j.conclusion), log });
   }
   return prepareCiLogs(jobs, {
     maxJobs: settings.logMaxJobs, maxLinesPerJob: settings.logMaxLinesPerJob, maxBytes: settings.logMaxBytes,
@@ -313,7 +313,7 @@ export async function ciReviewStep(deps: CiReviewDeps, rt: CiRuntime, input: CiR
 }
 
 /** Standardregel (Antwort nach dem letzten Factory-Kommentar) oder Kettenende-Regel (F-08), wie in 6.6 */
-function isHumanCommentOpen(comments: readonly CiComment[], roles: CommentRoles): boolean {
+export function isHumanCommentOpen(comments: readonly CiComment[], roles: CommentRoles): boolean {
   let last = -1;
   comments.forEach((c, i) => { if (roles.isFactory(c)) last = i; });
   if (comments.slice(last + 1).some((c) => roles.isHuman(c))) return true;

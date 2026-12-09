@@ -29,9 +29,11 @@ test("T-02 success ⇒ green", () => {
   assert.deepEqual(r.run, { id: 100, status: "completed", conclusion: "success", detailsUrl: URL1 });
 });
 
-test("T-02 failure und timed_out ⇒ red", () => {
+test("T-02 nur failure ⇒ red; timed_out von ci-required löst keinen Fix aus (ignore)", () => {
   assert.equal(state([cr({ conclusion: "failure" })]), "red");
-  assert.equal(state([cr({ conclusion: "timed_out" })]), "red");
+  const t = evaluateCiRequired([cr({ conclusion: "timed_out" })], H);
+  assert.equal(t.state, "ignore");
+  assert.match(t.reason, /timed_out/);
 });
 
 test("T-02 cancelled, skipped, neutral, stale, action_required ⇒ ignore", () => {

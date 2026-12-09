@@ -100,12 +100,12 @@ test("T-05 höchstens 3 fehlgeschlagene Jobs, in Reihenfolge; der Rest wird gez�
   assert.deepEqual(blocks(custom).map((b) => b.name), ["a", "b"]);
 });
 
-test("T-05 nur Jobs mit conclusion=failure; der Aggregat-Job ci-required ist ausgenommen", () => {
+test("T-05 nur Jobs mit conclusion=failure oder timed_out; der Aggregat-Job ci-required ist ausgenommen", () => {
   const p = prep([
     job(CI_AGGREGATE_JOB, log(10, 3)), job("ok", log(10), "success"), job("abgebrochen", log(10), "cancelled"),
     job("übersprungen", log(10), "skipped"), job("zeit", log(10), "timed_out"), job("echt", log(10, 4)),
   ]);
-  assert.deepEqual(blocks(p).map((b) => b.name), ["echt"]);
+  assert.deepEqual(blocks(p).map((b) => b.name), ["zeit", "echt"]);
   const onlyAggregate = prep([job(CI_AGGREGATE_JOB, log(10, 3))]);
   assert.equal(onlyAggregate.logsAvailable, false);
   assert.equal(prep([job("ok", log(5), "success")]).logsAvailable, false);

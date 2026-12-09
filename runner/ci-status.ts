@@ -75,7 +75,10 @@ export function evaluateCiRequired(checkRuns: unknown, head: string): CiCheckRes
   if (status !== "completed") return unknown(`unbekannter status "${status}"`, run);
   switch (conclusion) {
     case "success": return { state: "green", reason: "ci-required success", run };
-    case "failure": case "timed_out": return { state: "red", reason: `ci-required ${conclusion}`, run };
+    // Nur `failure` löst einen automatischen Fix aus. Ein Zeitlimit des Aggregat-Jobs sagt nichts über einen Codefehler
+    // und wird wie ein überholter Lauf ignoriert (Entscheidung zu Arbeitspaket 5). Seine Job-Logs bleiben auswertbar.
+    case "failure": return { state: "red", reason: "ci-required failure", run };
+    case "timed_out": return { state: "ignore", reason: "ci-required timed_out löst keinen Fix aus", run };
     default:
       if (conclusion !== null && IGNORED.has(conclusion)) return { state: "ignore", reason: `ci-required ${conclusion}`, run };
       return unknown(`unbekannte conclusion ${JSON.stringify(conclusion)}`, run);

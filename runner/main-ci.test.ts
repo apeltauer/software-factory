@@ -9,7 +9,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { chownSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setFactoryLogin, tick, type Config } from "./main.ts";
@@ -75,6 +75,9 @@ function install(w: World, repo: string) {
         // der Text kommt über stdin und wird nach dem Lauf gesetzt
         (call as any).after = i.comments.at(-1);
       }
+      else if (bin === "gh" && a === "auth" && b === "token") out = "tok\n";
+      else if (bin === "gh" && a === "issue" && b === "edit") out = "";
+      else if (bin === "docker" && (a === "run" || a === "rm" || a === "kill")) out = "";
       else { code = 1; err = `unerwarteter Aufruf im Test: ${joined}`; }
       return {
         stdout: new Blob([out]).stream(), stderr: new Blob([err]).stream(), kill() {},
@@ -118,9 +121,13 @@ async function runTick(world: World, ciFix: unknown | ((repo: string) => unknown
   const lines: string[] = [];
   const orig = console.log;
   console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
-  try { for (let i = 0; i < ticks; i++) await tick(cfg(typeof ciFix === "function" ? ciFix(unique) : ciFix, unique)); } finally { console.log = orig; }
+  const config = cfg(typeof ciFix === "function" ? ciFix(unique) : ciFix, unique);
+  try { for (let i = 0; i < ticks; i++) await tick(config); } finally { console.log = orig; }
   world.console = lines;
-  return { repo: unique, calls: world.calls.map((c) => c.cmd.join(" ").replaceAll(unique, "<repo>")), lines };
+  const dashed = unique.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase();
+  const norm = (s: string) => s.replaceAll(config.dataDir, "<data>").replaceAll(unique.replace("/", "__"), "<repo__>")
+    .replaceAll(`sf-${dashed}-`, "sf-<repo->").replaceAll(unique, "<repo>");
+  return { repo: unique, calls: world.calls.map((c) => norm(c.cmd.join(" "))), argv: world.calls.map((c) => c.cmd.map(norm)), lines };
 }
 
 const isWrite = (cmd: string) => /^gh (issue (comment|edit|close|reopen)|pr (edit|merge|close|comment|ready)|run |api .*(-X|--method|-f ))|^docker (run|kill|rm|build|start|stop)/.test(cmd);
@@ -256,4 +263,61 @@ Hinweis`, 3)])];
   let i = 0;
   for (const c of r.calls) if (c === base.calls[i]) i++;
   assert.equal(i, base.calls.length);
+});
+
+
+// ---------- T-61: alle bisherigen Zustände bei off, T-60: der Start-Pfad ----------
+
+const bot = botComment;
+const T61: Record<string, () => World> = (() => {
+  const w = (issues: Iss[], prs: Record<number, any[]> = {}): World => ({ issues, openPrs: prs, checkRuns: redCheck(), calls: [], console: [], seen: 0 });
+  return {
+    "new": () => w([issue(1, "new")]),
+    "ohne Label": () => w([issue(1, null)]),
+    "altes Label queued": () => w([issue(1, "queued")]),
+    "checking (Prüf-Job verloren)": () => w([issue(1, "checking", [bot("checking:check -->\nx", 1)])]),
+    "question ohne Antwort": () => w([issue(1, "question", [bot("question:check -->\nFrage", 1)])]),
+    "question mit Antwort": () => w([issue(1, "question", [bot("question:check -->\nFrage", 1), humanComment("Antwort", 2)])]),
+    "rejected mit Antwort": () => w([issue(1, "rejected", [bot("rejected:check -->\nNein", 1), humanComment("Neu gedacht", 2)])]),
+    "approved": () => w([issue(1, "approved", [bot("approved:check -->\nok", 1)])]),
+    "working (Job verloren)": () => w([issue(1, "working", [bot("working:build -->\nlos", 1)])]),
+    "working nach rework": () => w([issue(1, "working", [bot("rework:accept -->\nzurück", 1)])], { 1: [openPr(1)] }),
+    "accepting": () => w([issue(1, "accepting", [bot("accepting:build -->\nPR", 1)])], { 1: [openPr(1)] }),
+    "review ohne Kommentar": () => w([issue(1, "review", [bot("review:accept -->\nok", 1)])], { 1: [openPr(1)] }),
+    "review mit Änderungswunsch": () => w([issue(1, "review", [bot("review:accept -->\nok", 1), humanComment("Bitte ändern", 2)])], { 1: [openPr(1)] }),
+    "review mit Wunsch ohne PR": () => w([issue(1, "review", [bot("review:accept -->\nok", 1), humanComment("Bitte ändern", 2)])]),
+    "done": () => w([issue(1, "done", [bot("done:x -->\nfertig", 1)])]),
+    "failed ohne Kommentar": () => w([issue(1, "failed", [bot("failed:build -->\nFehler", 1)])]),
+    "failed mit Kommentar": () => w([issue(1, "failed", [bot("failed:build -->\nFehler", 1), humanComment("nochmal", 2)])]),
+  };
+})();
+
+test("T-61 bei off (ohne ciFix, off, on ohne Pflichtparameter, ungültiger Modus) ist jeder bisherige Zustand byte-gleich", async () => {
+  const printed: Record<string, string[]> = {};
+  for (const [name, make] of Object.entries(T61)) {
+    const base = await runTick(make(), undefined);
+    printed[name] = base.calls;
+    for (const ciFix of [{ mode: "off" }, { mode: "on" }, { mode: "kaputt" }, { mode: "off", minRunBudgetUsd: 10, maxBundleBytes: 1, maxCommitsPerAttempt: 1 }]) {
+      const r = await runTick(make(), ciFix);
+      assert.deepEqual(r.calls, base.calls, `${name} / ${JSON.stringify(ciFix)}`);
+    }
+    assert.ok(!base.calls.some((c) => /check-runs|actions\/|rate_limit/.test(c)), name);
+  }
+  if (process.env.SF_PRINT_CALLS) console.error("T61CALLS:" + JSON.stringify(printed));
+});
+
+const canChown = (() => { try { chownSync(mkdtempSync(join(tmpdir(), "sf-chown-")), 1001, 1001); return true; } catch { return false; } })();
+
+test("T-60 der Start-Pfad ruft docker run mit den bisherigen Argumenten auf (nur mit chown-Recht, sonst übersprungen)",
+  { skip: canChown ? false : "chown auf UID 1001 ist als Nicht-Root nicht erlaubt; der Lauf mit CAP_CHOWN deckt das ab" }, async () => {
+  const w = T61["approved"]();
+  const r = await runTick(w, undefined);
+  const run = r.argv.find((a) => a[0] === "docker" && a[1] === "run");
+  assert.ok(run, "docker run wurde aufgerufen");
+  const args = run.slice(1);
+  assert.deepEqual(args.slice(0, 4), ["run", "-d", "--name", "sf-<repo->1"]);
+  assert.ok(args.includes("GH_TOKEN") && args.includes("CLAUDE_CODE_OAUTH_TOKEN") || args.includes("ANTHROPIC_API_KEY"));
+  assert.ok(!args.includes("--cap-drop") && !args.includes("--user") && !args.includes("--security-opt"), "der alte Pfad ist nicht gehärtet und nicht verändert");
+  assert.ok(args.includes("GUARDED=1") === false);
+  assert.ok(args.includes("<data>/jobs/<repo__>__1:/work"));
 });
