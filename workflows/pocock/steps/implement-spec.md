@@ -3,7 +3,7 @@
 Du läufst unbeaufsichtigt in der Software Factory. Spec = das Issue oben, Tickets = seine Sub-Issues.
 
 - **Integrations-Branch ist `factory/$ISSUE`.** Er ist bereits ausgecheckt. Lege keinen anderen an. Pushe ihn (`git push -u origin factory/$ISSUE`) nach dem ersten Merge eines Tickets.
-- Öffne dann einen **Entwurfs-PR** von `factory/$ISSUE` gegen `$FACTORY_DEFAULT_BRANCH`. Im PR-Text stehen `Closes #$ISSUE` und je Ticket `Refs #<ticket>` (**kein** `Closes` für Tickets: die Factory schließt nur nachweislich verifizierte Tickets nach dem Merge selbst). Schreibe den PR-Text nach dem Skill `pr`.
+- Öffne dann einen **Entwurfs-PR** von `factory/$ISSUE` gegen `$FACTORY_DEFAULT_BRANCH`. Im PR-Text stehen `Closes #$ISSUE` und je Ticket `Refs $ISSUE_REPO_PREFIX#<ticket>` (**kein** `Closes` für Tickets: die Factory schließt nur nachweislich verifizierte Tickets nach dem Merge selbst). Schreibe den PR-Text nach dem Skill `pr`.
 - Gibt es schon einen offenen PR für `factory/$ISSUE`, nutze ihn weiter.
 - Arbeite **nur offene Tickets** ab. Bereits erledigte (geschlossene) Tickets nicht erneut umsetzen. Nennt der Auftrag „Bereits verifizierte Tickets", setze diese **nicht** erneut um und melde sie nicht erneut. Bei „bereits als umgesetzt gemeldet" nichts neu schreiben, nur auf Befunde hin anpassen.
 - Halte die **Reihenfolge der Abhängigkeiten** ein (`blocked by`): beginne kein Ticket, dessen Blocker noch nicht umgesetzt ist.

@@ -83,6 +83,8 @@ case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$
 { [ "$STAGE" = "rework" ] || [ "$STAGE" = "unresolved" ]; } && { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] || { echo "rework braucht --body-file mit den Befunden" >&2; exit 2; }; }
 
 : "${REPO:?}" "${ISSUE:?}"
+# Das Issue (Status, Kommentare, Tickets) liegt im Issue-Repository, der Pull Request im Repository mit dem Code (REPO).
+ISSUE_REPO="${ISSUE_REPO:-$REPO}"
 PHASE="${PHASE:-build}"
 
 # Nachweise je Ticket (nur Pocock-Workflow, nur Abnahme). Vor jeder Änderung an GitHub prüfen: ohne Nachweise gibt es kein accepted.
@@ -90,7 +92,7 @@ if [ "$PHASE" = "accept" ] && [ "${WORKFLOW:-}" = "pocock" ]; then
   case "$STAGE" in
     accepted|review|rework|unresolved)
       EXPECT=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){subIssues(first:100){nodes{number state}}}}}' \
-        -f o="${REPO%%/*}" -f r="${REPO#*/}" -F n="$ISSUE" \
+        -f o="${ISSUE_REPO%%/*}" -f r="${ISSUE_REPO#*/}" -F n="$ISSUE" \
         --jq '[.data.repository.issue.subIssues.nodes[] | select(.state == "OPEN") | .number] | join(",")' 2>/dev/null || true)
       if [ -n "$TICKETS_FILE" ]; then
         OPTS=(); case "$STAGE" in accepted|review) OPTS=(--expect "$EXPECT" --all-pass) ;; esac
@@ -102,14 +104,14 @@ if [ "$PHASE" = "accept" ] && [ "${WORKFLOW:-}" = "pocock" ]; then
 fi
 
 # Status-Label tauschen
-CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
+CURRENT=$(gh issue view "$ISSUE" -R "$ISSUE_REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
 ARGS=(--add-label "factory:$STATUS")
 for L in $CURRENT; do [ "$L" != "factory:$STATUS" ] && ARGS+=(--remove-label "$L"); done
-gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
+gh issue edit "$ISSUE" -R "$ISSUE_REPO" "${ARGS[@]}" >/dev/null
 
 MARK="<!-- software-factory:$STATUS:$PHASE -->"
 [ "$STAGE" = "rework" ] && MARK="<!-- software-factory:rework:$PHASE -->"
-comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
+comment() { gh issue comment "$ISSUE" -R "$ISSUE_REPO" --body-file - >/dev/null; }
 
 case "$STAGE" in
   approved)

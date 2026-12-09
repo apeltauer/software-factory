@@ -7,6 +7,9 @@ set -euo pipefail
 log() { echo "[factory] $*"; }
 
 : "${REPO:?}" "${ISSUE:?}" "${BRANCH:?}"
+# REPO ist das Repository mit dem Code (Branch, Pull Request). Das Issue liegt standardmäßig dort, bei einem Ziel-Repository im Issue-Repository.
+ISSUE_REPO="${ISSUE_REPO:-$REPO}"
+if [ "$ISSUE_REPO" = "$REPO" ]; then ISSUE_REF="#$ISSUE"; ISSUE_REPO_PREFIX=""; else ISSUE_REF="$ISSUE_REPO#$ISSUE"; ISSUE_REPO_PREFIX="$ISSUE_REPO"; fi
 MODEL="${MODEL:-opus}"
 export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept = unabhängige Abnahme
 WORKFLOW="${WORKFLOW:-starter-kit}"
@@ -139,16 +142,16 @@ reported_end() {
 }
 
 # Anweisungen eines Schritts mit den Werten dieses Laufs
-step_text() { sed -e 's/\$FACTORY_DEFAULT_BRANCH/'"$DEFAULT_BRANCH"'/g' -e 's/\$ISSUE/'"$ISSUE"'/g' "/factory/workflows/$WORKFLOW/steps/$1.md"; }
+step_text() { sed -e 's/\$FACTORY_DEFAULT_BRANCH/'"$DEFAULT_BRANCH"'/g' -e 's|\$ISSUE_REPO_PREFIX|'"$ISSUE_REPO_PREFIX"'|g' -e 's|#\$ISSUE|'"$ISSUE_REF"'|g' -e 's/\$ISSUE/'"$ISSUE"'/g' "/factory/workflows/$WORKFLOW/steps/$1.md"; }
 
 : > /work/claude.jsonl; : > /work/claude.err
 set +e
 if [ "$WORKFLOW" = "pocock" ] && [ "$PHASE" = "build" ]; then
   # Matt Pococks Skills dürfen nur per /befehl gestartet werden: die Factory ruft sie nacheinander auf, jeder Schritt mit frischem Kontext.
-  ISSUE_URL="https://github.com/$REPO/issues/$ISSUE"
+  ISSUE_URL="https://github.com/$ISSUE_REPO/issues/$ISSUE"
   CODE=0
   if [ "$MODE" = "new" ] || [ "$MODE" = "retry" ]; then
-    SUBS=$(gh issue view "$ISSUE" -R "$REPO" --json subIssues --jq '.subIssues.totalCount' 2>/dev/null || echo 0)
+    SUBS=$(gh issue view "$ISSUE" -R "$ISSUE_REPO" --json subIssues --jq '.subIssues.totalCount' 2>/dev/null || echo 0)
     if [ "${SUBS:-0}" = "0" ]; then
       log "Schritt 1: /to-tickets"
       factory-report architecture "Spec wird in Tickets zerlegt (/to-tickets)" >/dev/null
@@ -188,7 +191,7 @@ $(step_text finish)"; CODE=$?
       duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
       result: (last.result // "")}' /work/claude.jsonl >> /work/claude.jsonl 2>/dev/null
 else
-  log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
+  log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $ISSUE_REPO#$ISSUE auf $BRANCH in $REPO"
   run_claude "$(cat /work/prompt.md)"; CODE=$?
 fi
 set -e
