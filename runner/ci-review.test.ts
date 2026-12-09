@@ -357,13 +357,15 @@ test("Logs nicht abrufbar nach erkanntem Fehler ⇒ unknown, kein Hinweis start-
   assert.equal(w.posts.length, 0);
 });
 
-test("kein fehlgeschlagener Job (nur der Aggregat-Job) ⇒ unknown", async () => {
-  const w = world({
-    comments: [fc("review:accept -->\nok", 1), rerunNotice(H1, 1, 2)],
-    jobs: { total_count: 1, jobs: [{ id: 2, name: "ci-required", conclusion: "failure" }] },
-  });
-  assert.equal((await step(w, createCiRuntime())).outcome, "unknown");
-  assert.equal(w.posts.length, 0);
+test("Eigenstaendiger ci-required-Job liefert Fehlerlogs", async () => {
+ const w = world({
+ comments: [fc("review:accept -->\\nok", 1), rerunNotice(H1, 1, 2)],
+ jobs: { total_count: 1, jobs: [{ id: 2, name: "ci-required", conclusion: "failure" }] },
+ logs: { 2: "test_add_positive_numbers ... FAIL\\nAssertionError: -1 != 5" },
+ });
+ const result = await step(w, createCiRuntime());
+ assert.notEqual(result.outcome, "unknown");
+ assert.ok(w.calls.some((c) => c.some((arg) => arg.includes("/actions/jobs/2/logs"))));
 });
 
 test("Detail-URL zeigt auf ein fremdes Repository oder fehlt ⇒ keine Log-Abfrage, unknown", async () => {

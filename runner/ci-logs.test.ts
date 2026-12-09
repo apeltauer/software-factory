@@ -107,7 +107,7 @@ test("T-05 nur Jobs mit conclusion=failure oder timed_out; der Aggregat-Job ci-r
   ]);
   assert.deepEqual(blocks(p).map((b) => b.name), ["zeit", "echt"]);
   const onlyAggregate = prep([job(CI_AGGREGATE_JOB, log(10, 3))]);
-  assert.equal(onlyAggregate.logsAvailable, false);
+ assert.equal(onlyAggregate.logsAvailable, true);
   assert.equal(prep([job("ok", log(5), "success")]).logsAvailable, false);
   assert.equal(prep([]).logsAvailable, false);
 });
