@@ -712,3 +712,36 @@ test("factory-report accepted: ohne vollständige Ticket-Nachweise keine Änderu
   const other = sh(bin, dir, [join(bin, "factory-report"), "accepted", "ok", "--pr", "https://x/pull/1"], { ...env, WORKFLOW: "starter-kit" });
   assert.notEqual(other.stderr.includes("--tickets-file"), true);
 });
+
+// ---------- Login-Variablen der Agent-Container ----------
+
+import { agentAuthVar, agentEnvArgs, hasAgentLogin } from "./main.ts";
+
+test("Agent-Login: ANTHROPIC_AUTH_TOKEN vor OAuth-Token vor API-Key", () => {
+  assert.equal(agentAuthVar({ ANTHROPIC_AUTH_TOKEN: "a", CLAUDE_CODE_OAUTH_TOKEN: "b", ANTHROPIC_API_KEY: "c" }), "ANTHROPIC_AUTH_TOKEN");
+  assert.equal(agentAuthVar({ CLAUDE_CODE_OAUTH_TOKEN: "b", ANTHROPIC_API_KEY: "c" }), "CLAUDE_CODE_OAUTH_TOKEN");
+  assert.equal(agentAuthVar({ ANTHROPIC_API_KEY: "c" }), "ANTHROPIC_API_KEY");
+  assert.equal(agentAuthVar({}), "ANTHROPIC_API_KEY");
+});
+
+test("Agent-Login: ohne irgendeine Login-Variable startet der Runner nicht", () => {
+  assert.equal(hasAgentLogin({}), false);
+  assert.equal(hasAgentLogin({ ANTHROPIC_BASE_URL: "https://gw.example" }), false);
+  for (const n of ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]) assert.equal(hasAgentLogin({ [n]: "x" }), true);
+});
+
+test("Agent-Container bekommen nur Variablennamen, nie Werte, ohne Doppelte", () => {
+  const args = agentEnvArgs({ ANTHROPIC_AUTH_TOKEN: "geheim-1", ANTHROPIC_API_KEY: "geheim-2", CLAUDE_CODE_OAUTH_TOKEN: "geheim-3" });
+  const names = args.filter((_, i) => i % 2 === 1);
+  assert.ok(args.filter((_, i) => i % 2 === 0).every((v) => v === "-e"));
+  assert.deepEqual(names.sort(), ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
+  assert.ok(names.every((n) => !n.includes("=")) && !args.join(" ").includes("geheim"));
+  // OAuth-Login: Token wird nur ohne ANTHROPIC_AUTH_TOKEN durchgereicht
+  assert.ok(agentEnvArgs({ CLAUDE_CODE_OAUTH_TOKEN: "x" }).includes("CLAUDE_CODE_OAUTH_TOKEN"));
+  assert.ok(!agentEnvArgs({ ANTHROPIC_AUTH_TOKEN: "x", CLAUDE_CODE_OAUTH_TOKEN: "y" }).includes("CLAUDE_CODE_OAUTH_TOKEN"));
+});
+
+test("redact entfernt auch ANTHROPIC_AUTH_TOKEN aus öffentlichen Texten", () => {
+  assert.ok(!redact("ANTHROPIC_AUTH_TOKEN=abc123 ANTHROPIC_BASE_URL=https://x").includes("abc123"));
+  assert.ok(redact("ANTHROPIC_BASE_URL=https://x").includes("https://x"));
+});
