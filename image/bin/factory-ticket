@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Meldet den Fortschritt eines Tickets (Sub-Issue der Spec) lokal an die Factory.
+# Schreibt nur Dateien unter /work und ruft GitHub nicht auf. Status-Labels setzt und Tickets schließt ausschließlich der Runner.
+#
+#   factory-ticket started     <nr>                       ich beginne dieses Ticket
+#   factory-ticket implemented <nr> "<was umgesetzt ist>" umgesetzt, auf dem Branch, Tests des Tickets laufen
+#   factory-ticket blocked     <nr> "<Grund>"             ich komme hier nicht weiter (z. B. fehlende Voraussetzung)
+#   factory-ticket acceptance  <datei> [--expect 61,62] [--all-pass]
+#                                                         Abnahme: prüft die Nachweisdatei und legt sie als Ergebnis ab
+#
+# Nachweisdatei der Abnahme (JSON):
+#   {"tickets":[{"number":61,"criteria":[{"text":"<Akzeptanzkriterium>","pass":true,"evidence":"<Szenario, Beobachtung, Screenshot>"}]}]}
+set -euo pipefail
+
+WORK="${FACTORY_WORK:-/work}"
+LEDGER="$WORK/tickets.json"
+die() { echo "$*" >&2; exit 2; }
+
+CMD="${1:-}"; shift || true
+
+# Mehrere Sub-Agents melden parallel: kurze Sperre über ein Verzeichnis (mkdir ist atomar), Datei danach atomar ersetzen
+LOCKDIR="$WORK/.tickets.lock"
+lock() {
+  local i=0
+  until mkdir "$LOCKDIR" 2>/dev/null; do
+    i=$((i + 1)); [ $i -gt 100 ] && die "Meldung nicht möglich: Sperre $LOCKDIR belegt."
+    sleep 0.1
+  done
+  trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
+}
+
+report() {
+  local state="$1" nr="${2:-}" text="${3:-}"
+  [[ "$nr" =~ ^[0-9]+$ ]] || die "Ticketnummer fehlt oder ist keine Zahl."
+  case "$state" in implemented|blocked) [ -n "$text" ] || die "$state braucht eine Zusammenfassung bzw. einen Grund." ;; esac
+  mkdir -p "$WORK"
+  lock
+  local cur="{}"
+  if [ -f "$LEDGER" ]; then cur=$(cat "$LEDGER"); fi
+  printf '%s' "$cur" | jq -e 'type == "object"' >/dev/null 2>&1 || die "$LEDGER ist kein gültiges JSON-Objekt."
+  printf '%s' "$cur" | jq --arg n "$nr" --arg s "$state" --arg t "$text" \
+    '. + {($n): {state: $s, summary: $t, at: (now | todate)}}' > "$LEDGER.tmp"
+  mv "$LEDGER.tmp" "$LEDGER"
+  echo "Ticket #$nr: $state"
+}
+
+acceptance() {
+  local file="${1:-}"; shift || true
+  local expect="" allpass=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expect) expect="${2:-}"; shift 2 ;;
+      --all-pass) allpass=true; shift ;;
+      *) die "Unbekannte Option: $1" ;;
+    esac
+  done
+  [ -n "$file" ] && [ -f "$file" ] || die "Nachweisdatei fehlt: $file"
+  jq -e '
+    (.tickets | type == "array" and length > 0) and
+    all(.tickets[]; (.number | type == "number") and (.criteria | type == "array") and
+      all(.criteria[]; (.pass | type == "boolean") and ((.pass == false) or ((.evidence | type == "string") and (.evidence | explode | any(. > 32))))))
+  ' "$file" >/dev/null 2>&1 \
+    || die "Nachweisdatei ungültig. Erwartet: {\"tickets\":[{\"number\":61,\"criteria\":[{\"text\":\"…\",\"pass\":true,\"evidence\":\"…\"}]}]} (bei pass=true ist evidence Pflicht)."
+  if [ -n "$expect" ]; then
+    local missing
+    missing=$(jq -r --arg e "$expect" '[ ($e | split(",") | map(select(length > 0) | tonumber))[] as $n | select([.tickets[].number] | index($n) | not) | $n ] | map("#" + tostring) | join(", ")' "$file")
+    [ -z "$missing" ] || die "Es fehlen Nachweise für: $missing. Jedes offene Ticket der Spec muss geprüft werden."
+  fi
+  if $allpass; then
+    local bad
+    bad=$(jq -r '[.tickets[] | select((.criteria | length) == 0 or any(.criteria[]; .pass != true)) | "#" + (.number | tostring)] | join(", ")' "$file")
+    [ -z "$bad" ] || die "accepted ist nur möglich, wenn jedes Kriterium jedes Tickets bestanden ist. Nicht bestanden oder ohne Kriterien: $bad. Melde stattdessen rework."
+  fi
+  mkdir -p "$WORK"
+  cp "$file" "$WORK/acceptance.json.tmp"
+  mv "$WORK/acceptance.json.tmp" "$WORK/acceptance.json"
+  echo "Nachweise abgelegt: $WORK/acceptance.json"
+}
+
+case "$CMD" in
+  started)     report started "${1:-}" ;;
+  implemented) report implemented "${1:-}" "${2:-}" ;;
+  blocked)     report blocked "${1:-}" "${2:-}" ;;
+  acceptance)  acceptance "$@" ;;
+  *) die "Unbekannter Befehl '$CMD'. Erlaubt: started implemented blocked acceptance" ;;
+esac
