@@ -43,6 +43,30 @@ export async function fetchRemoteHead(gh: CiGh, repo: string, issue: number): Pr
   return sha;
 }
 
+/**
+ * PR offen, kein Draft, richtiger Factory-Branch im selben Repository, Head laut PR und laut Ref-API gleich `expectedHead`.
+ * Wirft `CheckFailed`. Wird vor dem Start eines geschützten Laufs (S-16 Nachweis 1) und vor dem Push (S-07) verwendet.
+ */
+export async function checkPrAndHead(gh: CiGh, repo: string, issue: number, expectedHead: string): Promise<PrePushOk> {
+  let list: unknown;
+  try {
+    list = parseJson(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue}`, "--state", "open",
+      "--json", "number,url,isDraft,headRefOid,headRefName,state,isCrossRepository"]), "PR-Liste");
+  } catch (e) { if (e instanceof CheckFailed) throw e; throw new CheckFailed("api-error", `PR nicht lesbar: ${String(e).slice(0, 200)}`); }
+  if (!Array.isArray(list)) throw new CheckFailed("api-error", "PR-Liste ist keine Liste");
+  const open = list.filter((p): p is Record<string, unknown> => isObj(p) && p.state === "OPEN" && p.headRefName === `factory/${issue}`);
+  if (open.length === 0) throw new CheckFailed("pr-closed", "kein offener PR für den Branch");
+  if (open.length > 1) throw new CheckFailed("pr-ambiguous", "mehrere offene PRs für denselben Branch");
+  const pr = open[0];
+  if (pr.isCrossRepository !== false) throw new CheckFailed("pr-foreign", "PR stammt nicht eindeutig aus demselben Repository");
+  if (pr.isDraft !== false) throw new CheckFailed("pr-draft", "PR ist ein Draft");
+  if (typeof pr.number !== "number" || typeof pr.url !== "string" || typeof pr.headRefOid !== "string" || !SHA_RE.test(pr.headRefOid)) throw new CheckFailed("api-error", "PR-Antwort unvollständig");
+  if (pr.headRefOid !== expectedHead) throw new CheckFailed("head-moved", "der Head des PR ist nicht mehr der erwartete", "stale");
+  const remoteHead = await fetchRemoteHead(gh, repo, issue);
+  if (remoteHead !== expectedHead) throw new CheckFailed("head-moved", "der Remote-Head ist nicht mehr der erwartete", "stale");
+  return { remoteHead, pr: { number: pr.number, url: pr.url } };
+}
+
 export function prePushCheck(input: PrePushInput): Promise<Verdict<PrePushOk>> {
   return failClosedAsync<PrePushOk>(async () => {
     const { repo, issue, baseSha, candidate } = input;
@@ -50,32 +74,14 @@ export function prePushCheck(input: PrePushInput): Promise<Verdict<PrePushOk>> {
       || !SHA_RE.test(String(baseSha)) || !SHA_RE.test(String(candidate))) throw new CheckFailed("invalid-input", "ungültige Eingabe");
     if (baseSha === candidate) throw new CheckFailed("no-commit", "Kandidat entspricht der Basis", "no-commit");
 
-    // PR: offen, kein Draft, richtiger Factory-Branch im selben Repository
-    let list: unknown;
-    try {
-      list = parseJson(await input.gh(["pr", "list", "-R", repo, "--head", `factory/${issue}`, "--state", "open",
-        "--json", "number,url,isDraft,headRefOid,headRefName,state,isCrossRepository"]), "PR-Liste");
-    } catch (e) { if (e instanceof CheckFailed) throw e; throw new CheckFailed("api-error", `PR nicht lesbar: ${String(e).slice(0, 200)}`); }
-    if (!Array.isArray(list)) throw new CheckFailed("api-error", "PR-Liste ist keine Liste");
-    const open = list.filter((p): p is Record<string, unknown> => isObj(p) && p.state === "OPEN" && p.headRefName === `factory/${issue}`);
-    if (open.length === 0) throw new CheckFailed("pr-closed", "kein offener PR für den Branch");
-    if (open.length > 1) throw new CheckFailed("pr-ambiguous", "mehrere offene PRs für denselben Branch");
-    const pr = open[0];
-    if (pr.isCrossRepository !== false) throw new CheckFailed("pr-foreign", "PR stammt nicht eindeutig aus demselben Repository");
-    if (pr.isDraft !== false) throw new CheckFailed("pr-draft", "PR ist ein Draft");
-    if (typeof pr.number !== "number" || typeof pr.url !== "string" || typeof pr.headRefOid !== "string" || !SHA_RE.test(pr.headRefOid)) throw new CheckFailed("api-error", "PR-Antwort unvollständig");
-
-    // Remote-Head unverändert: laut PR und laut Ref-API
-    if (pr.headRefOid !== baseSha) throw new CheckFailed("head-moved", "der Head des PR ist nicht mehr base_sha", "stale");
-    const remoteHead = await fetchRemoteHead(input.gh, repo, issue);
-    if (remoteHead !== baseSha) throw new CheckFailed("head-moved", "der Remote-Head ist nicht mehr base_sha", "stale");
+    const { remoteHead, pr } = await checkPrAndHead(input.gh, repo, issue, baseSha);
 
     // Nur Fast-Forward: der Remote-Head ist Vorfahre des Kandidaten, im frischen Prüf-Klon
     const r = input.git(["merge-base", "--is-ancestor", remoteHead, candidate], { cwd: input.cloneDir });
     if (!r || r.error) throw new CheckFailed("ancestor-check-failed", "Fast-Forward-Prüfung nicht möglich");
     if (r.status === 1) throw new CheckFailed("not-fast-forward", "der Kandidat ist kein Fast-Forward des Remote-Heads");
     if (r.status !== 0) throw new CheckFailed("ancestor-check-failed", `Fast-Forward-Prüfung endete mit ${r.status}`);
-    return { ok: true, remoteHead, pr: { number: pr.number, url: pr.url } };
+    return { ok: true, remoteHead, pr };
   }, input.timeoutMs ?? 60_000);
 }
 

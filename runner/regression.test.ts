@@ -75,4 +75,6 @@ test("T-62 der Runner kennt die neuen Module nur über importierte, reine Pfade 
   assert.ok(!main.includes("requestCiRerun"));
   assert.ok(!main.includes("reserveRun"));
   assert.ok(!/guarded:\s*true/.test(main), "kein Start eines geschützten Containers in diesem Stand");
+  // Arbeitspaket 7: die geschützte Kette ist als Modul vorhanden, aber nicht in den Runner eingehängt
+  for (const name of ["ci-chain", "runGuardedChain", "ci-bundle", "ci-prepush", "pushFastForward", "verifyBundle"]) assert.ok(!main.includes(name), `main.ts darf ${name} noch nicht kennen`);
 });
