@@ -119,10 +119,22 @@ export function formatCiMarker(m: CiMarker): string {
 export type CiVerdict = "accepted" | "returned" | "unresolved";
 
 export type CiMarkerState = {
-  /** `fix`-Marker nach dem letzten menschlichen Kommentar (ein Kommentar zählt höchstens einmal) */
+  /**
+   * Versuche des laufenden Zyklus: verschiedene Ordnungszahlen `n`, deren erster `fix`-Marker nach dem letzten
+   * menschlichen Kommentar steht. Ein Kommentar zählt höchstens einen Versuch (den ersten `fix`-Marker), und ein
+   * erneut geschriebener Start-Kommentar mit derselben Ordnungszahl zählt nie ein zweites Mal.
+   */
   attemptsInCycle: number;
-  /** alle `fix`-Marker des Tasks, lebenslang */
+  /** alle verschiedenen Ordnungszahlen `n` des Tasks, lebenslang (gleiche Regel wie oben) */
   attemptsInIssue: number;
+  /** Ordnungszahl für den nächsten Start-Marker: größte bisherige `n` plus 1 */
+  nextFixOrdinal: number;
+  /**
+   * Der neueste Versuch, dem noch kein `accepted`, `unresolved` oder `aborted` folgt. Nach einem Runner-Neustart
+   * ohne laufenden Container ist das ein verlorener Versuch (F-18), nie ein Anlass für einen zweiten Start.
+   * `returned` beendet ihn nicht: Danach folgt der Rework derselben Kette.
+   */
+  openAttempt: { n: number; sha: string } | null;
   /** `exhausted` oder `aborted` steht nach dem letzten menschlichen Kommentar */
   blockedByMarker: boolean;
   blockedBy: Extract<CiMarker, { kind: "exhausted" | "aborted" }> | null;
@@ -152,23 +164,27 @@ export function deriveCiMarkerState(comments: readonly CiComment[], roles: Comme
   const validHead = head !== undefined && SHA_RE.test(head) ? head : undefined;
 
   const s: CiMarkerState = {
-    attemptsInCycle: 0, attemptsInIssue: 0, blockedByMarker: false, blockedBy: null,
+    attemptsInCycle: 0, attemptsInIssue: 0, nextFixOrdinal: 1, openAttempt: null, blockedByMarker: false, blockedBy: null,
     rerunDoneForHead: false, lastRerunForHead: null, waitNoticeSent: false, readyNoticeSent: false,
     dryNoticesSent: [], verdictForHead: null, acceptancePassedForHead: false, apiwarnsInCycle: 0,
   };
   const dry = new Set<string>();
+  // Ordnungszahl → Index des Kommentars, in dem sie zuerst steht. Dublikate (erneut geschriebene Kommentare,
+  // etwa nach einem Neustart zwischen Schreiben und Merken) ändern nichts.
+  const fixFirst = new Map<number, { index: number; sha: string }>();
+  const apiwarnFirst = new Map<number, number>();
+  const terminalAt: number[] = []; // Indizes von Kommentaren mit accepted, unresolved oder aborted
 
   comments.forEach((c, i) => {
     const markers = ciMarkersOf(c, roles);
     if (markers.length === 0) return;
     const inCycle = i > lastHuman;
-    if (markers.some((m) => m.kind === "fix")) { // ein Kommentar zählt höchstens einen Versuch
-      s.attemptsInIssue++;
-      if (inCycle) s.attemptsInCycle++;
-    }
+    const firstFix = markers.find((m): m is Extract<CiMarker, { kind: "fix" }> => m.kind === "fix"); // höchstens ein Versuch je Kommentar
+    if (firstFix && !fixFirst.has(firstFix.n)) fixFirst.set(firstFix.n, { index: i, sha: firstFix.sha });
     for (const m of markers) {
+      if (m.kind === "accepted" || m.kind === "unresolved" || m.kind === "aborted") terminalAt.push(i);
       if (inCycle && (m.kind === "exhausted" || m.kind === "aborted")) { s.blockedByMarker = true; s.blockedBy = m; }
-      if (inCycle && m.kind === "apiwarn") s.apiwarnsInCycle++;
+      if (m.kind === "apiwarn" && !apiwarnFirst.has(m.n)) apiwarnFirst.set(m.n, i);
       if (!validHead) continue;
       if (m.kind === "rerun" && m.sha === validHead) { s.rerunDoneForHead = true; s.lastRerunForHead = { runId: m.runId, runAttempt: m.runAttempt }; }
       else if (m.kind === "waiting" && m.sha === validHead) s.waitNoticeSent = true;
@@ -179,6 +195,16 @@ export function deriveCiMarkerState(comments: readonly CiComment[], roles: Comme
   });
   s.dryNoticesSent = [...dry];
   s.acceptancePassedForHead = s.verdictForHead === "accepted";
+
+  s.attemptsInIssue = fixFirst.size;
+  let newest: { n: number; index: number; sha: string } | null = null;
+  for (const [n, f] of fixFirst) {
+    if (f.index > lastHuman) s.attemptsInCycle++;
+    if (n >= s.nextFixOrdinal) s.nextFixOrdinal = n + 1;
+    if (newest === null || n > newest.n) newest = { n, index: f.index, sha: f.sha };
+  }
+  if (newest && !terminalAt.some((t) => t > newest!.index)) s.openAttempt = { n: newest.n, sha: newest.sha };
+  for (const i of apiwarnFirst.values()) if (i > lastHuman) s.apiwarnsInCycle++;
   return s;
 }
 
