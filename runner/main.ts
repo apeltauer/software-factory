@@ -8,7 +8,8 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { CiFixRawConfig } from "./ci-fix.ts";
+import { resolveCiFixConfig, type CiFixRawConfig } from "./ci-fix.ts";
+import { ciReviewStep, createCiRuntime, type CiReviewDeps } from "./ci-review.ts";
 
 export type Config = {
   repos: string[];
@@ -668,6 +669,27 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   return false;
 }
 
+// ---------- CI-Selbstkorrektur (Issue #71): Stufen off und dry-run ----------
+
+const ciRuntime = createCiRuntime();
+const ciRoles = (cfg: Config) => ({
+  isFactory: (c: Comment) => isFactoryComment(c),
+  isHuman: (c: Comment) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)),
+});
+const ciDeps = (cfg: Config): CiReviewDeps => ({
+  gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
+  log, now: () => Date.now(), postComment: comment, roles: ciRoles(cfg), redact,
+  knownSecrets: () => [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password]
+    .filter((v): v is string => typeof v === "string" && v.length > 0),
+});
+/** Schalterstufe je Repository. Ohne `ciFix` in der Config (oder bei `off`) ist es `off`: dann geschieht im Folgenden nichts. */
+function ciSettingsFor(cfg: Config, repo: string) {
+  if (cfg.ciFix === undefined) return null;
+  const { settings, warnings } = resolveCiFixConfig(cfg.ciFix, repo);
+  for (const w of warnings) if (!ciRuntime.warned.has(`${repo}:${w}`)) { ciRuntime.warned.add(`${repo}:${w}`); log("ci:config-warning", { repo, warning: w }); }
+  return settings.mode === "off" ? null : settings;
+}
+
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
   const issues: Issue[] = (await listOpenIssues(cfg, repo))
     // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
@@ -741,7 +763,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
-    if (!phase) continue;
+    if (!phase) {
+      // Nichts für den bestehenden Ablauf zu tun: Bei Stufe dry-run die CI beobachten. Bei off läuft hier keine Zeile mehr.
+      const ci = current === "review" ? ciSettingsFor(cfg, repo) : null;
+      if (ci) await ciReviewStep(ciDeps(cfg), ciRuntime, { repo, issue, settings: ci, slotFree: slots.free > 0 });
+      continue;
+    }
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
     if (lost && !(await lostJob(cfg, repo, issue))) continue;

@@ -1,0 +1,259 @@
+// Integrationstests auf Ebene von `tick`/`tickRepo` (Arbeitspaket 4): GitHub und Docker sind simuliert.
+// Ausführen: node --test runner/main-ci.test.ts
+//
+// Belegt: Bei `ciFix` aus oder ohne Angabe läuft exakt dieselbe Abfragefolge wie vor dem Paket (keine zusätzliche Abfrage).
+// Bei `dry-run` kommt zu dieser Folge nur Lesendes dazu und höchstens ein Kommentar `dry:<aktion>`.
+//
+// Mit SF_PRINT_CALLS=1 gibt der Test die Aufrufe als `CALLS:<json>` aus. So lässt sich dieselbe Datei gegen den Stand
+// vor dem Paket laufen lassen und die Folgen vergleichen (Nachweis der Unverändertheit bei off).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setFactoryLogin, tick, type Config } from "./main.ts";
+
+const H = "3".repeat(40);
+const MARK = "<!-- software-factory:";
+let repoSeq = 0;
+
+type Call = { cmd: string[]; stdin: string };
+type Iss = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: any[] };
+type World = {
+  issues: Iss[];
+  /** Issue-Nummer → Antwort der PR-Abfrage (nur `--state open`) */
+  openPrs: Record<number, any[]>;
+  checkRuns: any;
+  runningContainer?: { issue: number };
+  calls: Call[];
+  console: string[];
+  seen: number;
+};
+
+const label = (...names: string[]) => names.map((name) => ({ name }));
+const issue = (n: number, status: string | null, comments: any[] = []): Iss => ({
+  number: n, title: `T${n}`, body: "B", url: `https://github.com/x/y/issues/${n}`,
+  labels: label("factory", ...(status ? [`factory:${status}`] : [])), comments,
+});
+const botComment = (body: string, minute: number) => ({ author: { login: "bot" }, body: `${MARK}${body}`, createdAt: new Date(Date.UTC(2026, 11, 9, 9, minute)).toISOString() });
+const humanComment = (body: string, minute: number) => ({ author: { login: "human" }, body, createdAt: new Date(Date.UTC(2026, 11, 9, 9, minute)).toISOString() });
+const openPr = (n: number, head = H) => ({ number: 100 + n, url: `https://github.com/x/y/pull/${100 + n}`, state: "OPEN", isDraft: false, headRefName: `factory/${n}`, headRefOid: head });
+const redCheck = (head = H) => ({ total_count: 1, check_runs: [{ id: 1, name: "ci-required", status: "completed", conclusion: "failure", started_at: "2026-12-09T09:00:00Z", head_sha: head, app: { slug: "github-actions" }, details_url: "https://github.com/x/y/actions/runs/55/job/66" }] });
+
+function install(w: World, repo: string) {
+  (globalThis as any).Bun = {
+    spawn(cmd: string[], opts: any) {
+      const call: Call = { cmd, stdin: "" };
+      w.calls.push(call);
+      const [bin, a, b] = cmd;
+      let out = "";
+      let code = 0;
+      let err = "";
+      const joined = cmd.join(" ");
+      if (bin === "docker" && a === "ps" && joined.includes("label=software-factory=1")) out = w.runningContainer ? "sf-x-y-4\n" : "";
+      else if (bin === "docker" && a === "ps") out = "";
+      else if (bin === "docker" && a === "inspect") {
+        out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String(w.runningContainer?.issue), "sf.phase": "build", "sf.mode": "new" } },
+          State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]);
+      }
+      else if (bin === "gh" && a === "issue" && b === "list") out = cmd.includes("closed") ? "[]" : JSON.stringify(w.issues);
+      else if (bin === "gh" && a === "pr" && b === "list") {
+        const n = Number(cmd[cmd.indexOf("--head") + 1].split("/")[1]);
+        out = cmd.includes("open") ? JSON.stringify(w.openPrs[n] ?? []) : "[]";
+      }
+      else if (bin === "gh" && a === "api" && /\/check-runs\?/.test(cmd[2])) out = JSON.stringify(w.checkRuns);
+      else if (bin === "gh" && a === "issue" && b === "view") {
+        const n = Number(cmd[3]);
+        const i = w.issues.find((x) => x.number === n)!;
+        out = JSON.stringify({ labels: i.labels, comments: i.comments });
+      }
+      else if (bin === "gh" && a === "issue" && b === "comment") {
+        const n = Number(cmd[3]);
+        const i = w.issues.find((x) => x.number === n)!;
+        i.comments.push({ author: { login: "bot" }, body: "", createdAt: new Date(Date.UTC(2026, 11, 9, 10, ++w.seen)).toISOString() });
+        // der Text kommt über stdin und wird nach dem Lauf gesetzt
+        (call as any).after = i.comments.at(-1);
+      }
+      else { code = 1; err = `unerwarteter Aufruf im Test: ${joined}`; }
+      return {
+        stdout: new Blob([out]).stream(), stderr: new Blob([err]).stream(), kill() {},
+        exited: (async () => {
+          if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text();
+          if ((call as any).after) (call as any).after.body = call.stdin;
+          return code;
+        })(),
+      };
+    },
+  };
+}
+
+function cfg(ciFix: unknown, repo: string): Config {
+  const c: any = {
+    repos: [repo], label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60, jobTimeoutMinutes: 90,
+    image: "x", dataDir: mkdtempSync(join(tmpdir(), "sf-ci-")), containerMemory: "3g", maxReworks: 2, allowedUsers: ["human"],
+  };
+  if (ciFix !== undefined) c.ciFix = ciFix;
+  return c;
+}
+
+/** Mehrere Issues in verschiedenen Zuständen, bei denen nichts gestartet wird */
+function scenario(): World {
+  return {
+    issues: [
+      issue(1, "question", [botComment("question:check -->\nFrage", 1)]),                    // wartet auf Antwort
+      issue(2, "review", [botComment("review:accept -->\nAbnahme", 2)]),                      // PR offen, CI rot
+      issue(3, "review", [botComment("review:accept -->\nAbnahme", 3)]),                      // kein PR
+      issue(4, "working", [botComment("working:build -->\nlos", 4)]),                         // Container läuft
+      issue(5, "failed", [botComment("failed:build -->\nFehler", 5)]),                        // wartet auf Kommentar
+    ],
+    openPrs: { 2: [openPr(2)] }, checkRuns: redCheck(), runningContainer: { issue: 4 }, calls: [], console: [], seen: 0,
+  };
+}
+
+async function runTick(world: World, ciFix: unknown | ((repo: string) => unknown), ticks = 1, repo = "x/y") {
+  const unique = `${repo}${++repoSeq}`;
+  install(world, unique);
+  setFactoryLogin("bot");
+  const lines: string[] = [];
+  const orig = console.log;
+  console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
+  try { for (let i = 0; i < ticks; i++) await tick(cfg(typeof ciFix === "function" ? ciFix(unique) : ciFix, unique)); } finally { console.log = orig; }
+  world.console = lines;
+  return { repo: unique, calls: world.calls.map((c) => c.cmd.join(" ").replaceAll(unique, "<repo>")), lines };
+}
+
+const isWrite = (cmd: string) => /^gh (issue (comment|edit|close|reopen)|pr (edit|merge|close|comment|ready)|run |api .*(-X|--method|-f ))|^docker (run|kill|rm|build|start|stop)/.test(cmd);
+
+test("off: ohne ciFix, mit mode off und mit Repo-Überschreibung off läuft exakt dieselbe Abfragefolge", async () => {
+  const baseline = await runTick(scenario(), undefined);
+  if (process.env.SF_PRINT_CALLS) console.error("CALLS:" + JSON.stringify(baseline.calls));
+  const off = await runTick(scenario(), { mode: "off" });
+  const offRepo = await runTick(scenario(), (repo: string) => ({ mode: "dry-run", repos: { [repo]: { mode: "off" } } }));
+  const otherRepo = await runTick(scenario(), { mode: "dry-run", repos: { "anderes/repo": { mode: "dry-run" } }, });
+  assert.deepEqual(off.calls, baseline.calls);
+  assert.deepEqual(offRepo.calls, baseline.calls);
+  // Gegenprobe: ohne Überschreibung gilt dry-run, und die Abfragefolge unterscheidet sich
+  assert.notDeepEqual(otherRepo.calls, baseline.calls);
+});
+
+test("off: keine einzige Abfrage nach Check-Runs, Workflow-Läufen, Jobs, Logs oder Rate-Limit", async () => {
+  for (const ciFix of [undefined, { mode: "off" }, { mode: "off", minRunBudgetUsd: 10 }]) {
+    const r = await runTick(scenario(), ciFix, 3);
+    const hits = r.calls.filter((c) => /check-runs|actions\/|rate_limit/.test(c));
+    assert.deepEqual(hits, []);
+    assert.ok(!r.calls.some((c) => /^gh issue comment/.test(c)));
+    assert.ok(!r.lines.some((l) => l.includes('"event":"ci:')), "keine CI-Ereignisse im Log");
+    assert.ok(!r.calls.some(isWrite));
+  }
+});
+
+test("off: die PR-Abfragen sind die bisherigen (je Review-Issue nur die Abfrage nach gemergtem PR)", async () => {
+  const r = await runTick(scenario(), undefined);
+  const prCalls = r.calls.filter((c) => c.startsWith("gh pr list"));
+  assert.deepEqual(prCalls, [
+    "gh pr list -R <repo> --head factory/2 --state merged --json number,url,state",
+    "gh pr list -R <repo> --head factory/3 --state merged --json number,url,state",
+  ]);
+});
+
+test("off: ungültige Konfiguration führt nie zu CI-Abfragen (Stufe on ohne Pflichtparameter bleibt off)", async () => {
+  const baseline = await runTick(scenario(), undefined);
+  const r = await runTick(scenario(), { mode: "on" });
+  assert.deepEqual(r.calls, baseline.calls);
+  const r2 = await runTick(scenario(), { mode: "kaputt" });
+  assert.deepEqual(r2.calls, baseline.calls);
+});
+
+test("on (mit gültigen Pflichtparametern) ist in diesem Paket wirkungslos: dieselbe Abfragefolge wie off", async () => {
+  const baseline = await runTick(scenario(), undefined);
+  const r = await runTick(scenario(), { mode: "on", minRunBudgetUsd: 10, maxBundleBytes: 1000, maxCommitsPerAttempt: 3 });
+  assert.deepEqual(r.calls, baseline.calls);
+});
+
+test("dry-run: zur bisherigen Abfragefolge kommt nur Lesendes dazu, ein Kommentar, kein Start, keine Zustandsänderung", async () => {
+  const baseline = await runTick(scenario(), undefined);
+  const w = scenario();
+  const r = await runTick(w, { mode: "dry-run" });
+  // die bisherigen Aufrufe sind in derselben Reihenfolge enthalten
+  let i = 0;
+  for (const c of r.calls) if (c === baseline.calls[i]) i++;
+  assert.equal(i, baseline.calls.length, "alle bisherigen Aufrufe unverändert und in Reihenfolge");
+  const extra = r.calls.filter((c) => !baseline.calls.includes(c));
+  for (const c of extra) assert.ok(/^gh (pr list .*--state open|api repos\/<repo>\/commits\/|issue view|issue comment)/.test(c), `unerwartet: ${c}`);
+  // nur Issue 2 (rot, PR offen) wird abgefragt
+  assert.ok(extra.some((c) => c.includes("--head factory/2 --state open")));
+  assert.equal(extra.filter((c) => /check-runs/.test(c)).length, 1, "Check-Runs nur für das eine Issue mit offenem PR");
+  // genau ein Kommentar, Typ dry:rerun
+  const comments = w.calls.filter((c) => c.cmd[1] === "issue" && c.cmd[2] === "comment");
+  assert.equal(comments.length, 1);
+  assert.ok(comments[0].stdin.startsWith(`${MARK}review:notice -->\n<!-- software-factory-ci:dry:rerun:${H} -->`));
+  assert.ok(!r.calls.some((c) => isWrite(c) && !/^gh issue comment/.test(c)));
+});
+
+test("dry-run: wiederholte Ticks schreiben den Hinweis nur einmal", async () => {
+  const w = scenario();
+  await runTick(w, { mode: "dry-run" }, 5);
+  const comments = w.calls.filter((c) => c.cmd[1] === "issue" && c.cmd[2] === "comment");
+  assert.equal(comments.length, 1);
+});
+
+test("dry-run: Issues ohne PR, mit laufendem Container, ohne Antwort oder in anderen Zuständen bekommen keine CI-Abfrage", async () => {
+  const w = scenario();
+  w.openPrs = {};
+  const r = await runTick(w, { mode: "dry-run" });
+  assert.ok(!r.calls.some((c) => /check-runs/.test(c)));
+  assert.ok(!r.calls.some((c) => /^gh issue comment/.test(c)));
+  const w2 = scenario();
+  w2.issues = [issue(4, "working", [botComment("working:build -->\nlos", 4)]), issue(1, "question", [botComment("question:check -->\nFrage", 1)])];
+  const r2 = await runTick(w2, { mode: "dry-run" });
+  assert.ok(!r2.calls.some((c) => /check-runs|^gh pr list .*--state open/.test(c)));
+});
+
+test("dry-run: CI grün oder wartend ⇒ keine Schreibaktion", async () => {
+  for (const conclusion of ["success", null]) {
+    const w = scenario();
+    w.checkRuns = { total_count: 1, check_runs: [{ ...redCheck().check_runs[0], conclusion, status: conclusion ? "completed" : "in_progress" }] };
+    const r = await runTick(w, { mode: "dry-run" });
+    assert.ok(!r.calls.some(isWrite), String(conclusion));
+  }
+});
+
+test("dry-run: GitHub-Fehler bei Check-Runs ⇒ unknown, keine Schreibaktion, übrige Issues laufen normal weiter", async () => {
+  const w = scenario();
+  w.checkRuns = undefined; // Antwort "undefined" ist kein JSON-Objekt
+  const r = await runTick(w, { mode: "dry-run" });
+  assert.ok(!r.calls.some(isWrite));
+  assert.ok(!r.lines.some((l) => l.includes('"event":"repo:error"')), "der Fehler bleibt im CI-Zweig und stoppt das Repo nicht");
+});
+
+test("dry-run: menschlicher Kommentar im Review ⇒ keine CI-Abfrage, bestehender Pfad (change-request) bleibt zuständig", async () => {
+  const w = scenario();
+  w.issues = [issue(2, "review", [botComment("review:accept -->\nAbnahme", 2), humanComment("Bitte ändern", 3)])];
+  const baseline = scenario();
+  baseline.issues = JSON.parse(JSON.stringify(w.issues));
+  const base = await runTick(baseline, undefined);
+  const r = await runTick(w, { mode: "dry-run" });
+  assert.ok(!r.calls.some((c) => /check-runs/.test(c)));
+  assert.deepEqual(r.calls, base.calls);
+});
+
+test("dry-run: vorhandener Hinweis für denselben Head ⇒ kein zweiter Kommentar, kein Start; bisheriger Ablauf unverändert", async () => {
+  const w = scenario();
+  w.issues = [issue(3, "review", [botComment(`review:notice -->
+<!-- software-factory-ci:dry:rerun:${H} -->
+Hinweis`, 3)])];
+  w.openPrs = { 3: [openPr(3)] };
+  w.runningContainer = undefined; // sonst räumt der bestehende Ablauf den Container eines nicht mehr offenen Issues ab
+  const baseline = scenario();
+  baseline.runningContainer = undefined;
+  baseline.issues = JSON.parse(JSON.stringify(w.issues));
+  const base = await runTick(baseline, undefined);
+  const r = await runTick(w, { mode: "dry-run" });
+  assert.ok(!r.calls.some((c) => /docker run/.test(c)));
+  assert.ok(!r.calls.some((c) => /^gh issue comment/.test(c)));
+  assert.ok(!r.calls.some(isWrite));
+  let i = 0;
+  for (const c of r.calls) if (c === base.calls[i]) i++;
+  assert.equal(i, base.calls.length);
+});
