@@ -16,7 +16,7 @@
 //
 // Reines Modul: Dateizugriff nur über `LedgerIO`, keine Bun-APIs.
 
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 export type RunKind = "attempt" | "followup";
@@ -31,11 +31,65 @@ export type SettleBasis = "full" | "reported" | "minimum" | "lost";
 export type LedgerIO = {
   read(): string | null;
   append(line: string): void;
+  /**
+   * Führt `fn` unter einer Sperre aus, die auch andere PROZESSE aussperrt (Host-Lock). Ohne Sperre (`undefined`) gilt nur die
+   * Unteilbarkeit innerhalb eines Prozesses. Kann die Sperre nicht erlangt werden, wirft `lock` (fail-closed).
+   */
+  lock?<T>(fn: () => T): T;
 };
 
+const withLock = <T>(io: LedgerIO, fn: () => T): T => (io.lock ? io.lock(fn) : fn());
+
+const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
+export type LockOptions = {
+  /** wie lange auf eine fremde Sperre gewartet wird, danach scheitert der Aufruf (Standard 10 s) */
+  timeoutMs?: number;
+  /** eine Sperre eines toten Prozesses wird erst nach dieser Zeit übernommen (Standard 10 s) */
+  staleMs?: number;
+};
+
+/**
+ * Sperrdatei `<ledger>.lock`, exklusiv angelegt (`O_EXCL`), mit der PID des Halters. Eine Sperre, deren Halter nicht mehr lebt und die
+ * älter als `staleMs` ist, wird übernommen. Verbleibendes Restrisiko: Zwei Prozesse übernehmen gleichzeitig dieselbe tote Sperre
+ * (setzt einen abgestürzten Halter voraus); das Ledger bleibt dabei fail-closed gegen Doppelvergabe nur im Normalbetrieb.
+ */
+function fileLock(lockPath: string, opts: LockOptions) {
+  const timeoutMs = opts.timeoutMs ?? 10_000, staleMs = opts.staleMs ?? 10_000;
+  let held = false;
+  return <T>(fn: () => T): T => {
+    if (held) return fn(); // wiederholter Aufruf innerhalb derselben Sperre
+    mkdirSync(dirname(lockPath), { recursive: true });
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        try { writeSync(fd, String(process.pid)); fsyncSync(fd); } finally { closeSync(fd); }
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        try {
+          const age = Date.now() - statSync(lockPath).mtimeMs;
+          const owner = Number(readFileSync(lockPath, "utf8").trim());
+          if (age > staleMs && (!Number.isInteger(owner) || owner <= 0 || !pidAlive(owner))) { unlinkSync(lockPath); continue; }
+        } catch { /* Sperre verschwand zwischenzeitlich: erneut versuchen */ }
+        if (Date.now() >= deadline) throw new Error("Ledger-Sperre nicht erhältlich (Zeitüberschreitung)");
+        sleepSync(5);
+      }
+    }
+    held = true;
+    try { return fn(); } finally { held = false; try { unlinkSync(lockPath); } catch { /* bereits entfernt */ } }
+  };
+}
+
 /** Datei-Implementierung: Anhängen mit `fsync` je Zeile (L-09). Nicht lesbar ⇒ wirft, der Aufrufer behandelt das fail-closed. */
-export function fileLedgerIO(path: string): LedgerIO {
+export function fileLedgerIO(path: string, lockOptions: LockOptions = {}): LedgerIO {
   return {
+    lock: fileLock(`${path}.lock`, lockOptions),
     read() {
       try { return readFileSync(path, "utf8"); }
       catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
@@ -144,6 +198,11 @@ const cents = (v: number) => Math.floor(v * 100 + 1e-9) / 100;
  * Prozesses. Das zurückgegebene `flagUsd` ist der Wert für `--max-budget-usd`. Ohne `ok: true` darf kein Lauf starten.
  */
 export function reserveRun(io: LedgerIO, req: ReserveRequest): ReserveResult {
+  try { return withLock(io, () => reserveLocked(io, req)); }
+  catch (e) { return { ok: false, reason: "ledger-unreadable", detail: String(e) }; }
+}
+
+function reserveLocked(io: LedgerIO, req: ReserveRequest): ReserveResult {
   if (!ID_RE.test(String(req.id)) || typeof req.repo !== "string" || req.repo === "" || !Number.isInteger(req.issue) || req.issue <= 0
     || (req.kind !== "attempt" && req.kind !== "followup") || !pos(req.runBudgetUsd) || !pos(req.taskBudgetUsd) || !pos(req.minRunBudgetUsd)) {
     return { ok: false, reason: "invalid" };
@@ -269,6 +328,11 @@ export function reservedAmount(io: LedgerIO, id: string): number | null {
  * (zum Beispiel nach einem Neustart) ändert nichts.
  */
 export function settleRun(io: LedgerIO, id: string, evidence: { minRunBudgetUsd: number; jsonl: CostSource | null; logs: CostSource | null; facts?: RunFacts }, now?: () => Date): SettleResult {
+  try { return withLock(io, () => settleLocked(io, id, evidence, now)); }
+  catch (e) { return { ok: false, reason: "ledger-unreadable", detail: String(e) }; }
+}
+
+function settleLocked(io: LedgerIO, id: string, evidence: { minRunBudgetUsd: number; jsonl: CostSource | null; logs: CostSource | null; facts?: RunFacts }, now?: () => Date): SettleResult {
   const flag = reservedAmount(io, id);
   if (flag === null) {
     // Entweder unbekannt oder das Ledger ist unlesbar: appendSettle unterscheidet beides.
@@ -296,6 +360,11 @@ export function openReservations(io: LedgerIO): { ok: true; open: { id: string; 
  * Zählt vorher wie nachher voll (L-11); die Abrechnung hält nur fest, dass der Lauf beendet ist.
  */
 export function settleLostRuns(io: LedgerIO, liveRunIds: ReadonlySet<string>, now?: () => Date): { settled: string[]; error?: string } {
+  try { return withLock(io, () => settleLostLocked(io, liveRunIds, now)); }
+  catch (e) { return { settled: [], error: String(e) }; }
+}
+
+function settleLostLocked(io: LedgerIO, liveRunIds: ReadonlySet<string>, now?: () => Date): { settled: string[]; error?: string } {
   const open = openReservations(io);
   if (!open.ok) return { settled: [], error: open.error };
   const settled: string[] = [];

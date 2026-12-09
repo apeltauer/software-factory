@@ -9,10 +9,16 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chownSync, mkdtempSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setFactoryLogin, tick, type Config } from "./main.ts";
+import { setContainerUid, setFactoryLogin, tick, type Config } from "./main.ts";
+
+// Der Runner setzt die Besitzer-UID der Job-Verzeichnisse per chown auf die UID des Job-Images. Ohne Root geht das nur auf die
+// eigene UID/GID. Der Test setzt deshalb die eigene UID als Container-UID (gleiche Codepfade, kein Mock von chown).
+const OWN_UID_USABLE = typeof process.getuid === "function" && process.getuid() > 0 && process.getgid?.() === process.getuid();
+
+if (OWN_UID_USABLE) setContainerUid(process.getuid!()); // gilt für alle Tests dieser Datei, damit auch Starts bis docker run laufen
 
 const H = "3".repeat(40);
 const MARK = "<!-- software-factory:";
@@ -306,10 +312,8 @@ test("T-61 bei off (ohne ciFix, off, on ohne Pflichtparameter, ungültiger Modus
   if (process.env.SF_PRINT_CALLS) console.error("T61CALLS:" + JSON.stringify(printed));
 });
 
-const canChown = (() => { try { chownSync(mkdtempSync(join(tmpdir(), "sf-chown-")), 1001, 1001); return true; } catch { return false; } })();
-
-test("T-60 der Start-Pfad ruft docker run mit den bisherigen Argumenten auf (nur mit chown-Recht, sonst übersprungen)",
-  { skip: canChown ? false : "chown auf UID 1001 ist als Nicht-Root nicht erlaubt; der Lauf mit CAP_CHOWN deckt das ab" }, async () => {
+test("T-60 der Start-Pfad ruft docker run mit den bisherigen Argumenten auf (läuft im Pflicht-Gate, kein Root nötig)",
+  { skip: OWN_UID_USABLE ? false : "UID und GID des Testprozesses sind verschieden oder Root: chown auf die eigene UID wäre nicht gleichwertig" }, async () => {
   const w = T61["approved"]();
   const r = await runTick(w, undefined);
   const run = r.argv.find((a) => a[0] === "docker" && a[1] === "run");

@@ -70,6 +70,8 @@ let CONTAINER_UID = 1001; // Nutzer im Job-Image, wird beim Start aus dem Image 
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
 let FACTORY_LOGIN = "";
 export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
+/** Nur für Tests: Der Runner liest die UID beim Start aus dem Image. Tests setzen die eigene UID, damit `chown` auch ohne Root klappt. */
+export const setContainerUid = (uid: number) => { CONTAINER_UID = uid; };
 
 function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));

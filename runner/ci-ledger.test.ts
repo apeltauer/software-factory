@@ -3,7 +3,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -329,4 +331,81 @@ test("fileLedgerIO: fehlende Datei ist leer, Zeilen werden angehängt, ein Eingr
   assert.equal((r as any).reason, "ledger-unreadable");
   writeFileSync(path, "");
   assert.equal(reserveRun(io, req("r3")).ok, true, "leere Datei ist ein leeres Ledger");
+});
+
+
+// ---------- Host-Lock: mehrere Prozesse (versehentlicher zweiter Runner) ----------
+
+const LEDGER_MODULE = pathToFileURL(join(import.meta.dirname ?? ".", "ci-ledger.ts")).href;
+const nodeFlags = process.execArgv.filter((a) => /^--(experimental|no-warnings|import)/.test(a));
+
+function child(code: string, env: Record<string, string>): Promise<{ code: number | null; err: string }> {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [...nodeFlags, "--no-warnings", "--input-type=module", "-e", code], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    p.stderr.on("data", (d) => { err += d; });
+    p.on("exit", (c) => resolve({ code: c, err }));
+  });
+}
+
+const RESERVER = `
+  import { existsSync } from "node:fs";
+  const { fileLedgerIO, reserveRun } = await import(process.env.MOD);
+  const io = fileLedgerIO(process.env.LEDGER);
+  while (!existsSync(process.env.GO)) {}
+  for (let i = 0; i < 30; i++) reserveRun(io, { id: process.env.PFX + "-" + i, repo: "a/b", issue: 7, kind: "followup", runBudgetUsd: 100, taskBudgetUsd: 300, minRunBudgetUsd: 10 });
+`;
+
+test("Host-Lock: mehrere gleichzeitige Prozesse vergeben das Budget nie doppelt (versehentlicher zweiter Runner)", async () => {
+  for (let round = 0; round < 3; round++) {
+    const dir = mkdtempSync(join(tmpdir(), "sf-ledger-mp-"));
+    const ledger = join(dir, "ledger.jsonl"), go = join(dir, "go");
+    const kids = Array.from({ length: 5 }, (_, k) => child(RESERVER, { MOD: LEDGER_MODULE, LEDGER: ledger, GO: go, PFX: `r${round}p${k}` }));
+    await new Promise((r) => setTimeout(r, 700));
+    writeFileSync(go, "1");
+    const results = await Promise.all(kids);
+    for (const r of results) assert.equal(r.code, 0, r.err);
+    const p = parseLedger(readFileSync(ledger, "utf8"));
+    assert.ok(p.ok, "das Ledger bleibt gültig");
+    const reserves = p.entries.filter((e) => e.type === "reserve");
+    assert.equal(reserves.length, 3, `Runde ${round}: genau drei Läufe à 100 USD`);
+    assert.equal(reserves.reduce((a, e) => a + (e as any).amountUsd, 0), 300);
+    assert.ok(!existsSync(`${ledger}.lock`), "die Sperre ist freigegeben");
+  }
+});
+
+test("Host-Lock: Sperre wird auch nach einer Exception freigegeben und lässt Aufrufer nacheinander durch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-ledger-lock-"));
+  const path = join(dir, "ledger.jsonl");
+  const io = fileLedgerIO(path);
+  assert.throws(() => io.lock!(() => { throw new Error("kaputt"); }), /kaputt/);
+  assert.ok(!existsSync(`${path}.lock`));
+  assert.equal(io.lock!(() => io.lock!(() => 42)), 42, "wiederholter Eintritt im selben Prozess verklemmt nicht");
+  assert.ok(!existsSync(`${path}.lock`));
+});
+
+test("Host-Lock: eine gehaltene Sperre eines lebenden Prozesses lässt nach dem Zeitlimit nichts durch (fail-closed)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-ledger-lock-"));
+  const path = join(dir, "ledger.jsonl");
+  writeFileSync(`${path}.lock`, String(process.pid)); // "lebender Halter" = dieser Prozess
+  const io = fileLedgerIO(path, { timeoutMs: 150, staleMs: 10 });
+  const r = reserveRun(io, req("r1"));
+  assert.equal(r.ok, false);
+  assert.equal((r as any).reason, "ledger-unreadable");
+  assert.match((r as any).detail, /Sperre/);
+  assert.equal(io.read(), null, "nichts geschrieben");
+  assert.equal(settleRun(io, "r1", { minRunBudgetUsd: 10, jsonl: src(1), logs: src(1) }).ok, false);
+  assert.ok(settleLostRuns(io, new Set()).error);
+});
+
+test("Host-Lock: die Sperre eines toten Prozesses wird nach staleMs übernommen, eine frische nicht", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-ledger-lock-"));
+  const path = join(dir, "ledger.jsonl");
+  writeFileSync(`${path}.lock`, "2147483646"); // PID, die es nicht gibt
+  const fresh = fileLedgerIO(path, { timeoutMs: 100, staleMs: 60_000 });
+  assert.equal(reserveRun(fresh, req("r1")).ok, false, "zu frisch: nicht übernommen");
+  await new Promise((r) => setTimeout(r, 30));
+  const stale = fileLedgerIO(path, { timeoutMs: 1000, staleMs: 10 });
+  assert.equal(reserveRun(stale, req("r1")).ok, true, "alt und Halter tot: übernommen");
+  assert.ok(!existsSync(`${path}.lock`));
 });
