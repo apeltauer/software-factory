@@ -754,3 +754,52 @@ test("redact entfernt auch ANTHROPIC_AUTH_TOKEN aus öffentlichen Texten", () =>
   assert.ok(!redact("ANTHROPIC_AUTH_TOKEN=abc123 ANTHROPIC_BASE_URL=https://x").includes("abc123"));
   assert.ok(redact("ANTHROPIC_BASE_URL=https://x").includes("https://x"));
 });
+
+// ---------- Einzeln freigegebene Sub-Issues ----------
+import { isFactoryTracked, selectTasks } from "./main.ts";
+
+const subIssue = (number: number, parent?: number) =>
+  ({ number, title: `T${number}`, body: "", url: "", labels: [{ name: "factory" }], comments: [], parent: parent ? { number: parent } : null }) as never;
+
+test("isFactoryTracked erkennt Label und Status, aber keine fremden Labels", () => {
+  assert.equal(isFactoryTracked(["factory"], "factory"), true);
+  assert.equal(isFactoryTracked(["factory:working"], "factory"), true);
+  assert.equal(isFactoryTracked(["chain:l9", "enhancement"], "factory"), false);
+  assert.equal(isFactoryTracked(["factoryx"], "factory"), false);
+});
+
+test("selectTasks: Issue ohne Elternteil bleibt eine Aufgabe und fragt nichts ab", async () => {
+  let calls = 0;
+  const tasks = await selectTasks([subIssue(5)], "factory", async () => { calls++; return []; });
+  assert.deepEqual(tasks.map((t) => t.number), [5]);
+  assert.equal(calls, 0);
+});
+
+test("selectTasks: Sub-Issue unter einem Elternteil ohne Factory-Label ist eine eigene Aufgabe", async () => {
+  const tasks = await selectTasks([subIssue(75, 74)], "factory", async () => ["chain:l9"]);
+  assert.deepEqual(tasks.map((t) => t.number), [75]);
+});
+
+test("selectTasks: Tickets einer Factory-Spec (Label oder Status) bleiben Teil ihrer Spec", async () => {
+  for (const parentLabels of [["factory"], ["factory:working"], ["factory:review"], ["factory:done"], ["factory:question"]]) {
+    const tasks = await selectTasks([subIssue(6, 3)], "factory", async () => parentLabels);
+    assert.deepEqual(tasks, [], `Elternteil mit ${parentLabels.join(",")}`);
+  }
+});
+
+test("selectTasks: nicht lesbarer Elternteil gilt als Spec, nichts wird gestartet", async () => {
+  assert.deepEqual(await selectTasks([subIssue(6, 3)], "factory", async () => null), []);
+  assert.deepEqual(await selectTasks([subIssue(6, 3)], "factory", async () => { throw new Error("HTTP 502"); }), []);
+});
+
+test("selectTasks: pro Elternteil genau eine Abfrage, gemischte Liste behält die Reihenfolge", async () => {
+  const asked: number[] = [];
+  const parents: Record<number, string[]> = { 74: ["chain:l9"], 3: ["factory:working"] };
+  const tasks = await selectTasks(
+    [subIssue(75, 74), subIssue(6, 3), subIssue(7), subIssue(76, 74)],
+    "factory",
+    async (p) => { asked.push(p); return parents[p]; },
+  );
+  assert.deepEqual(tasks.map((t) => t.number), [75, 7, 76]);
+  assert.deepEqual(asked.sort(), [3, 74]);
+});
