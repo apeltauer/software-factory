@@ -8,6 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import type { CiFixRawConfig } from "./ci-fix.ts";
 
 export type Config = {
   repos: string[];
@@ -32,6 +33,8 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Automatische CI-Selbstkorrektur (Issue #71). Ohne Angabe oder mit mode "off" ändert sich nichts. Auswertung: resolveCiFixConfig in ci-fix.ts */
+  ciFix?: CiFixRawConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
