@@ -1,0 +1,274 @@
+// Tests für die Container-Seite der geschützten Kette (Arbeitspaket 8): Entrypoint-Zweig GUARDED=1, `factory-report` im Dateimodus,
+// geschützte Anweisungstexte, U-01 (der Pfad ohne GUARDED bleibt unverändert).
+// Ausführen: node --test runner/ci-entrypoint.test.ts   (braucht bash, git, jq; kein Docker, kein Netzwerk, kein GitHub)
+// `claude`, `gh` und `git` werden durch Shims ersetzt, die ihre Aufrufe protokollieren.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validateReport } from "./ci-report.ts";
+
+const ROOT = join(import.meta.dirname, "..");
+const ENTRYPOINT = join(ROOT, "image/entrypoint.sh");
+const REPORT = join(ROOT, "image/bin/factory-report");
+const REAL_GIT = ["/usr/bin/git", "/bin/git"].find((p) => existsSync(p)) ?? "git";
+const SH_ENV = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+
+function sh(cmd: string, args: string[], opts: { cwd?: string; env?: Record<string, string> } = {}) {
+  return spawnSync(cmd, args, { cwd: opts.cwd, env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), ...SH_ENV, ...opts.env }, encoding: "utf8" });
+}
+const git = (cwd: string, ...a: string[]) => { const r = sh("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+
+type World = { dir: string; repo: string; fake: string; log: string; fh: string; home: string; head: string; tree: string; base: string };
+
+/** Frischer Klon wie ihn der Host anlegt (Branch factory/7), dazu Shims für claude, gh und git und eine FACTORY_HOME mit den Anweisungen */
+function makeWorld(o: { phase?: "build" | "accept"; mode?: string; runJson?: Record<string, unknown> | null } = {}): World {
+  const phase = o.phase ?? "build";
+  const dir = mkdtempSync(join(tmpdir(), "sf-ep-"));
+  const repo = join(dir, "repo"), fake = join(dir, "bin"), log = join(dir, "log"), fh = join(dir, "factory"), home = join(dir, "home");
+  for (const d of [repo, fake, log, fh, home]) mkdirSync(d);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "eins\n");
+  git(repo, "add", "-A"); git(repo, "commit", "-q", "-m", "basis");
+  git(repo, "checkout", "-q", "-B", "factory/7");
+  const base = git(repo, "rev-parse", "HEAD");
+  mkdirSync(join(repo, ".factory/in"), { recursive: true });
+  writeFileSync(join(repo, ".git/info/exclude"), ".factory/\n");
+  if (o.runJson !== null) writeFileSync(join(repo, ".factory/in/run.json"), JSON.stringify(o.runJson ?? { version: 1, phase, mode: o.mode ?? (phase === "build" ? "ci-fix" : "accept"), base, budgetUsd: 5 }));
+  writeFileSync(join(repo, ".factory/in/task.md"), "Auftrag: CI ist rot.\n");
+  cpSync(join(ROOT, "workflows/guarded"), join(fh, "workflows/guarded"), { recursive: true });
+  const script = (name: string, body: string) => { writeFileSync(join(fake, name), `#!/bin/bash\n${body}\n`); chmodSync(join(fake, name), 0o755); };
+  script("claude", `
+if [ "$1" = "--help" ]; then [ "\${FAKE_NO_FLAG:-}" = 1 ] && echo "usage: claude [options]" || echo "  --max-budget-usd <amount>  Limit"; exit 0; fi
+echo run >> "$FAKE_LOG/claude-runs"
+printf '%s\\n' "$@" > "$FAKE_LOG/claude-args"
+env > "$FAKE_LOG/claude-env"
+case "\${FAKE_ACTION:-none}" in
+  build) echo fix > fix.txt; git add fix.txt; git commit -q -m "fix: behoben"; factory-report built "behoben" ;;
+  accept-ok) printf -- '- ok\\n' > "$FAKE_LOG/bericht.md"; factory-report accepted "geprueft" --body-file "$FAKE_LOG/bericht.md" ;;
+  none) ;;
+esac
+echo '{"type":"result","subtype":"success","total_cost_usd":0.5,"is_error":false}'
+exit \${FAKE_EXIT:-0}`);
+  script("gh", `echo "$@" >> "$FAKE_LOG/gh-calls"; exit 1`);
+  script("git", `echo "$1" >> "$FAKE_LOG/git-calls"; exec ${REAL_GIT} "$@"`);
+  script("factory-report", `exec bash ${REPORT} "$@"`);
+  const head = git(repo, "rev-parse", "HEAD"), tree = git(repo, "rev-parse", "HEAD^{tree}");
+  return { dir, repo, fake, log, fh, home, head, tree, base };
+}
+const cleanup = (w: World) => rmSync(w.dir, { recursive: true, force: true });
+function withWorld(o: Parameters<typeof makeWorld>[0], fn: (w: World) => void) { const w = makeWorld(o); try { fn(w); } finally { cleanup(w); } }
+
+function runEntry(w: World, env: Record<string, string> = {}) {
+  return spawnSync("bash", [ENTRYPOINT], {
+    cwd: w.repo, encoding: "utf8",
+    env: {
+      PATH: `${w.fake}:${process.env.PATH ?? ""}`, HOME: w.home, ...SH_ENV,
+      REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "opus", WORKFLOW: "pocock", PHASE: "build", MODE: "ci-fix",
+      GUARDED: "1", FACTORY_HOME: w.fh, FACTORY_WORK_DIR: w.repo, FAKE_LOG: w.log, ...env,
+    },
+  });
+}
+const lines = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : []);
+
+// ---------- Entrypoint: Bau ----------
+
+test("GUARDED Bau: erste stdout-Zeile ist die Attestierung, genau ein claude-Aufruf, Bundle und Bericht entstehen", () => withWorld({}, (w) => {
+  const r = runEntry(w, { FAKE_ACTION: "build" });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(r.stdout.split("\n")[0], `SF-ATTEST start head=${w.head} tree=${w.tree}`);
+  assert.equal(lines(join(w.log, "claude-runs")).length, 1, "L-06: genau ein Aufruf");
+  const args = lines(join(w.log, "claude-args"));
+  assert.equal(args[args.indexOf("--max-budget-usd") + 1], "5");
+  assert.ok(args.includes("--dangerously-skip-permissions") && args.includes("--output-format"));
+  const out = join(w.repo, ".factory/out");
+  const bundle = sh("git", ["bundle", "verify", join(out, "candidate.bundle")], { cwd: w.repo });
+  assert.equal(bundle.status, 0, bundle.stderr);
+  const newHead = git(w.repo, "rev-parse", "HEAD");
+  assert.notEqual(newHead, w.head);
+  const report = JSON.parse(readFileSync(join(out, "result.json"), "utf8"));
+  assert.equal(validateReport(report, "build", newHead).state, "built");
+  assert.ok(existsSync(join(out, "claude.jsonl")) && readFileSync(join(out, "claude.jsonl"), "utf8").includes('"type":"result"'));
+  assert.ok(r.stdout.includes('"type":"result"'), "Ergebnis-Ereignisse zusätzlich auf stdout (L-11)");
+}));
+
+test("GUARDED: weder gh-Aufruf noch GitHub-Zugangsdaten, auch wenn die Umgebung des Prozesses welche hätte", () => withWorld({}, (w) => {
+  const r = runEntry(w, { FAKE_ACTION: "build" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0, "kein einziger gh-Aufruf");
+  const env = readFileSync(join(w.log, "claude-env"), "utf8");
+  assert.ok(!/^(GH_TOKEN|GITHUB_TOKEN)=/m.test(env));
+  const sub = new Set(lines(join(w.log, "git-calls")));
+  for (const bad of ["push", "fetch", "pull", "remote", "clone", "credential"]) assert.ok(!sub.has(bad), `kein git ${bad}`);
+}));
+
+test("GUARDED: ohne --max-budget-usd in claude --help gibt es keinen Aufruf (L-12)", () => withWorld({}, (w) => {
+  const r = runEntry(w, { FAKE_ACTION: "build", FAKE_NO_FLAG: "1" });
+  assert.equal(r.status, 4);
+  assert.equal(lines(join(w.log, "claude-runs")).length, 0);
+  assert.ok(!existsSync(join(w.repo, ".factory/out/candidate.bundle")));
+}));
+
+test("GUARDED: ungültige oder fehlende Eingaben beenden den Lauf vor dem claude-Aufruf", () => {
+  const bad: [string, Parameters<typeof makeWorld>[0]][] = [
+    ["run.json fehlt", { runJson: null }],
+    ["Phase passt nicht", { runJson: { version: 1, phase: "accept", mode: "accept", base: "a".repeat(40), budgetUsd: 5 } }],
+    ["Modus unbekannt", { runJson: { version: 1, phase: "build", mode: "new", base: "a".repeat(40), budgetUsd: 5 } }],
+    ["Budget fehlt", { runJson: { version: 1, phase: "build", mode: "ci-fix", base: "a".repeat(40) } }],
+    ["Budget kein Betrag", { runJson: { version: 1, phase: "build", mode: "ci-fix", base: "a".repeat(40), budgetUsd: "5; rm" } }],
+  ];
+  for (const [name, o] of bad) withWorld(o, (w) => {
+    const r = runEntry(w, { FAKE_ACTION: "build" });
+    assert.equal(r.status, 3, `${name}: ${r.stderr}${r.stdout}`);
+    assert.equal(lines(join(w.log, "claude-runs")).length, 0, name);
+  });
+});
+
+test("GUARDED: ungültige Phase in der Umgebung oder fehlende Anweisungen enden vor dem Aufruf", () => {
+  withWorld({}, (w) => { assert.equal(runEntry(w, { PHASE: "check" }).status, 3); assert.equal(lines(join(w.log, "claude-runs")).length, 0); });
+  withWorld({}, (w) => { rmSync(join(w.fh, "workflows/guarded/steps/ci-fix.md")); assert.equal(runEntry(w, { FAKE_ACTION: "build" }).status, 3); assert.equal(lines(join(w.log, "claude-runs")).length, 0); });
+});
+
+test("GUARDED Bau ohne neuen Commit: kein Bundle, der Host verwirft (no-commit)", () => withWorld({}, (w) => {
+  const r = runEntry(w, { FAKE_ACTION: "none" });
+  assert.equal(r.status, 0);
+  assert.ok(!existsSync(join(w.repo, ".factory/out/candidate.bundle")));
+}));
+
+test("GUARDED: der Exit-Code von claude bleibt erhalten", () => withWorld({}, (w) => {
+  assert.equal(runEntry(w, { FAKE_ACTION: "none", FAKE_EXIT: "9" }).status, 9);
+}));
+
+// ---------- Entrypoint: Abnahme ----------
+
+test("GUARDED Abnahme: ruft nur rev-parse auf (kein reset, clean, fetch, checkout), schreibt kein Bundle, Bericht passt", () => withWorld({ phase: "accept" }, (w) => {
+  const r = runEntry(w, { PHASE: "accept", MODE: "accept", FAKE_ACTION: "accept-ok" });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(r.stdout.split("\n")[0], `SF-ATTEST start head=${w.head} tree=${w.tree}`);
+  assert.deepEqual([...new Set(lines(join(w.log, "git-calls")))].sort(), ["rev-parse"]);
+  assert.ok(!existsSync(join(w.repo, ".factory/out/candidate.bundle")));
+  assert.equal(git(w.repo, "rev-parse", "HEAD"), w.head, "HEAD unverändert");
+  const report = JSON.parse(readFileSync(join(w.repo, ".factory/out/result.json"), "utf8"));
+  assert.equal(validateReport(report, "accept", w.head).state, "accepted");
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0);
+}));
+
+// ---------- factory-report im Dateimodus ----------
+
+function report(w: World, args: string[], env: Record<string, string> = {}) {
+  return spawnSync("bash", [REPORT, ...args], {
+    cwd: w.repo, encoding: "utf8",
+    env: { PATH: `${w.fake}:${process.env.PATH ?? ""}`, HOME: w.home, ...SH_ENV, FAKE_LOG: w.log, FACTORY_REPORT_MODE: "file", FACTORY_REPORT_FILE: join(w.dir, "result.json"), ...env },
+  });
+}
+const result = (w: World) => JSON.parse(readFileSync(join(w.dir, "result.json"), "utf8"));
+
+test("factory-report Dateimodus: gültige Zustände je Phase, keine gh-Aufrufe, --pr nicht nötig, Schema des Hosts erfüllt", () => withWorld({}, (w) => {
+  writeFileSync(join(w.dir, "befunde.md"), "Befund 1\n\nBefund 2\n");
+  const cases: [string, string[], string, string][] = [
+    ["build", ["built", "ok"], "built", "built"],
+    ["build", ["failed", "kaputt"], "failed", "failed"],
+    ["accept", ["accepted", "ok", "--body-file", join(w.dir, "befunde.md")], "accepted", "accepted"],
+    ["accept", ["review", "ok"], "accepted", "accepted"],
+    ["accept", ["rework", "mist", "--body-file", join(w.dir, "befunde.md")], "rework", "rework"],
+    ["accept", ["unresolved", "offen", "--body-file", join(w.dir, "befunde.md")], "unresolved", "unresolved"],
+    ["accept", ["failed", "kaputt"], "failed", "failed"],
+  ];
+  for (const [phase, args, , want] of cases) {
+    rmSync(join(w.dir, "result.json"), { force: true });
+    const r = report(w, args, { PHASE: phase });
+    assert.equal(r.status, 0, `${phase} ${args[0]}: ${r.stderr}`);
+    assert.equal(validateReport(result(w), phase as "build" | "accept", w.head).state, want, `${phase} ${args[0]}`);
+  }
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0);
+  assert.deepEqual(validateReport(result(w), "accept", w.head).findings, []);
+  rmSync(join(w.dir, "result.json")); report(w, ["rework", "mist", "--body-file", join(w.dir, "befunde.md")], { PHASE: "accept" });
+  assert.deepEqual(validateReport(result(w), "accept", w.head).findings, ["Befund 1", "Befund 2"]);
+}));
+
+test("factory-report Dateimodus: question wird gemeldet, der Host bricht dann ab; Zwischenschritte schreiben keine Datei", () => withWorld({}, (w) => {
+  assert.equal(report(w, ["question", "unklar", "--question", "was?"], { PHASE: "build" }).status, 0);
+  assert.equal(result(w).state, "question");
+  rmSync(join(w.dir, "result.json"));
+  for (const s of ["architecture", "implementing", "verifying"]) assert.equal(report(w, [s, "x"], { PHASE: "build" }).status, 0);
+  assert.ok(!existsSync(join(w.dir, "result.json")));
+}));
+
+test("factory-report Dateimodus: unpassende oder unerlaubte Zustände, fehlende Pflichtangaben und Symlink-Befunde enden mit Fehler ohne Datei", () => withWorld({}, (w) => {
+  writeFileSync(join(w.dir, "b.md"), "x\n"); symlinkSync(join(w.dir, "b.md"), join(w.dir, "link.md"));
+  const bad: [string, string[]][] = [
+    ["build", ["accepted", "x"]], ["build", ["rework", "x", "--body-file", join(w.dir, "b.md")]],
+    ["accept", ["built", "x"]], ["build", ["approved", "x"]], ["build", ["rejected", "x", "--question", "q"]], ["build", ["checking", "x"]],
+    ["build", ["built", ""]], ["accept", ["rework", "x"]], ["accept", ["unresolved", "x", "--body-file", join(w.dir, "link.md")]],
+    ["accept", ["rework", "x", "--body-file", join(w.dir, "fehlt.md")]], ["build", ["built", "x", "--unbekannt", "y"]],
+  ];
+  for (const [phase, args] of bad) {
+    const r = report(w, args, { PHASE: phase });
+    assert.equal(r.status, 2, `${phase} ${args.join(" ")}`);
+    assert.ok(!existsSync(join(w.dir, "result.json")), `${phase} ${args.join(" ")}`);
+  }
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0);
+}));
+
+test("factory-report Dateimodus: Steuerzeichen werden entfernt, Längen begrenzt, der Bericht bleibt für den Host gültig", () => withWorld({}, (w) => {
+  const long = "ä".repeat(5000) + "\u0001\u001b[31m";
+  const findings = Array.from({ length: 40 }, (_, i) => `Befund ${i} ${"x".repeat(900)}\u0007`).join("\n");
+  writeFileSync(join(w.dir, "f.md"), findings);
+  assert.equal(report(w, ["rework", long, "--body-file", join(w.dir, "f.md")], { PHASE: "accept" }).status, 0);
+  const v = validateReport(result(w), "accept", w.head);
+  assert.ok(v.summary.length <= 2000 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(v.summary));
+  assert.equal(v.findings.length, 20);
+  assert.ok(v.findings.every((f) => f.length <= 500));
+}));
+
+test("factory-report Dateimodus: unbekannte Felder oder Zusatzoptionen schleusen nichts in die Datei", () => withWorld({}, (w) => {
+  assert.equal(report(w, ["built", "ok", "--pr", "https://evil/x", "--tickets-file", "/etc/passwd"], { PHASE: "build" }).status, 0);
+  assert.deepEqual(Object.keys(result(w)).sort(), ["findings", "phase", "state", "summary", "version"]);
+}));
+
+// ---------- U-01: der alte Pfad ist unverändert ----------
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const stripGuarded = (s: string) => s.replace(/^# --- GUARDED BEGIN ---\n[\s\S]*?^# --- GUARDED END ---\n/gm, "");
+
+test("U-01 ohne die markierten Blöcke sind entrypoint.sh und factory-report Byte für Byte der Stand von origin/main (48e52dc)", () => {
+  assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "4056edc8a217e5d73bfd675d230e8ffe96eeea64c5b054b384d262ac09d3bdb7");
+  assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "26996113f066f0c3b3820157ca94ada448cc913baba93134905fbb63cf7b90b5");
+  for (const f of [ENTRYPOINT, REPORT]) assert.equal((readFileSync(f, "utf8").match(/# --- GUARDED BEGIN ---/g) ?? []).length, 1, "genau ein Block je Datei");
+});
+
+test("U-01 ohne GUARDED=1 läuft der alte Weg: keine Attestierung, gh wird wie bisher gebraucht", () => withWorld({}, (w) => {
+  const r = runEntry(w, { GUARDED: "", FAKE_ACTION: "build" });
+  assert.ok(!r.stdout.includes("SF-ATTEST"));
+  assert.ok(lines(join(w.log, "gh-calls")).length > 0, "der alte Pfad ruft gh auf (hier: Shim, scheitert)");
+  assert.equal(lines(join(w.log, "claude-runs")).length, 0);
+}));
+
+test("U-01 factory-report ohne Dateimodus ruft weiter gh auf", () => withWorld({}, (w) => {
+  const r = report(w, ["built", "x", "--pr", "https://github.com/a/b/pull/1"], { PHASE: "build", FACTORY_REPORT_MODE: "", REPO: "a/b", ISSUE: "7" });
+  assert.notEqual(r.status, 0, "gh-Shim scheitert");
+  assert.ok(lines(join(w.log, "gh-calls")).length > 0);
+  assert.ok(!existsSync(join(w.dir, "result.json")));
+}));
+
+// ---------- Anweisungstexte ----------
+
+test("geschützte Anweisungen: kein Push, kein gh pr/issue/api, kein finish; Regeln für Pfade und Tests sind genannt", () => {
+  const dir = join(ROOT, "workflows/guarded");
+  const files = [join(dir, "playbook.md"), ...readdirSync(join(dir, "steps")).map((f) => join(dir, "steps", f))];
+  assert.deepEqual(readdirSync(join(dir, "steps")).sort(), ["accept.md", "ci-fix.md", "rework.md"]);
+  for (const f of files) {
+    const t = readFileSync(f, "utf8");
+    assert.ok(!/gh (pr|issue|api|repo)\b/.test(t.replace(/`gh`/g, "")), `${f}: kein gh-Befehl`);
+    assert.ok(!/factory-report (verifying|checking|approved)/.test(t) && !/finish/i.test(t), `${f}: kein finish-Schritt`);
+    for (const l of t.split("\n").filter((l) => /git push|git fetch|git pull/.test(l))) assert.ok(/\b(kein|keinen|nie|Kein)\b/.test(l), `${f}: ${l}`);
+    assert.ok(!lstatSync(f).isSymbolicLink());
+  }
+  const play = readFileSync(join(dir, "playbook.md"), "utf8");
+  for (const must of [".github/**", ".factory/**", "CODEOWNERS", ".gitmodules", ".gitattributes", "spec.md", "Symlinks", "Merge-Commits", "Tests"]) assert.ok(play.includes(must), must);
+  assert.ok(readFileSync(join(dir, "steps/accept.md"), "utf8").includes("git reset"), "Abnahme verbietet reset, clean, checkout, fetch ausdrücklich");
+});
