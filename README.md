@@ -111,7 +111,7 @@ Die Factory liest `.factory/setup.json` im Ziel-Repo:
 Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem eigenen Server. Angemeldet wird mit deinem eigenen Abo über `claude setup-token`, den Weg, den Anthropic für Skripte und CI dokumentiert ([Authentication](https://code.claude.com/docs/en/authentication)). Das Repo speichert oder teilt keine fremden Logins.
 
 - Abo-Limits gelten für die Factory und deine normale Claude-Nutzung zusammen. Starte mit `maxParallel: 1–2`.
-- Statt `CLAUDE_CODE_OAUTH_TOKEN` geht auch `ANTHROPIC_AUTH_TOKEN` (zusammen mit `ANTHROPIC_BASE_URL`, z. B. für ein Gateway). Der Runner reicht diese Variablen an die Jobs weiter und schreibt ihre Werte nie in Kommentare oder Logs.
+- Statt `CLAUDE_CODE_OAUTH_TOKEN` geht auch `ANTHROPIC_AUTH_TOKEN` (zusammen mit `ANTHROPIC_BASE_URL`, z. B. für ein Gateway). Der Runner gibt immer nur das eine benutzte Login (Rangfolge: `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) plus `ANTHROPIC_BASE_URL` an die Jobs und schreibt Werte nie in Kommentare oder Logs.
 - Für Teams oder wenn du die Factory als Dienst für andere betreibst: `ANTHROPIC_API_KEY` verwenden ([Legal and Compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - Stand: November 2026. Anthropic kann die Regeln ändern, prüf die verlinkte Doku.
 

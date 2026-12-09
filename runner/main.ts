@@ -135,7 +135,8 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
 
 /**
  * Login der Agent-Container. Reihenfolge: ANTHROPIC_AUTH_TOKEN (z. B. Gateway oder Proxy), CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY.
- * Zusätzlich wird ANTHROPIC_BASE_URL durchgereicht, damit ein Gateway genutzt werden kann.
+ * An die Container geht nur dieses eine Zugangsdatum (Least Privilege) plus ANTHROPIC_BASE_URL, das kein Geheimnis ist
+ * und für ein Gateway nötig sein kann.
  */
 export type AgentEnv = Record<string, string | undefined>;
 export function agentAuthVar(env: AgentEnv = process.env): string {
@@ -145,8 +146,7 @@ export const hasAgentLogin = (env: AgentEnv = process.env) =>
   !!(env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY);
 /** `-e NAME`-Paare für `docker run`: nur Namen. Die Werte kommen aus der Umgebung des Runners, nie aus der Kommandozeile. */
 export function agentEnvArgs(env: AgentEnv = process.env): string[] {
-  const names = new Set([agentAuthVar(env), "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]);
-  return [...names].flatMap((n) => ["-e", n]);
+  return [agentAuthVar(env), "ANTHROPIC_BASE_URL"].flatMap((n) => ["-e", n]);
 }
 
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
@@ -1117,7 +1117,7 @@ async function main() {
   }
   const logins = ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"].filter((n) => process.env[n]);
   if (logins.length > 1) {
-    log("config:warning", { warning: `Mehrere Login-Arten gesetzt (${logins.join(", ")}). ANTHROPIC_AUTH_TOKEN und ANTHROPIC_API_KEY gehen immer an die Jobs, CLAUDE_CODE_OAUTH_TOKEN nur ohne ANTHROPIC_AUTH_TOKEN.` });
+    log("config:warning", { warning: `Mehrere Login-Arten gesetzt (${logins.join(", ")}). Es wird nur ${agentAuthVar()} an die Jobs gegeben.` });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();

@@ -730,15 +730,24 @@ test("Agent-Login: ohne irgendeine Login-Variable startet der Runner nicht", () 
   for (const n of ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]) assert.equal(hasAgentLogin({ [n]: "x" }), true);
 });
 
-test("Agent-Container bekommen nur Variablennamen, nie Werte, ohne Doppelte", () => {
+test("Agent-Container bekommen nur Variablennamen, nie Werte", () => {
   const args = agentEnvArgs({ ANTHROPIC_AUTH_TOKEN: "geheim-1", ANTHROPIC_API_KEY: "geheim-2", CLAUDE_CODE_OAUTH_TOKEN: "geheim-3" });
-  const names = args.filter((_, i) => i % 2 === 1);
   assert.ok(args.filter((_, i) => i % 2 === 0).every((v) => v === "-e"));
-  assert.deepEqual(names.sort(), ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
-  assert.ok(names.every((n) => !n.includes("=")) && !args.join(" ").includes("geheim"));
-  // OAuth-Login: Token wird nur ohne ANTHROPIC_AUTH_TOKEN durchgereicht
-  assert.ok(agentEnvArgs({ CLAUDE_CODE_OAUTH_TOKEN: "x" }).includes("CLAUDE_CODE_OAUTH_TOKEN"));
-  assert.ok(!agentEnvArgs({ ANTHROPIC_AUTH_TOKEN: "x", CLAUDE_CODE_OAUTH_TOKEN: "y" }).includes("CLAUDE_CODE_OAUTH_TOKEN"));
+  assert.ok(args.filter((_, i) => i % 2 === 1).every((n) => /^[A-Z_]+$/.test(n)));
+  assert.ok(!args.join(" ").includes("geheim"));
+});
+
+test("Agent-Container bekommen genau ein Zugangsdatum plus ANTHROPIC_BASE_URL", () => {
+  const names = (env: Record<string, string>) => agentEnvArgs(env).filter((_, i) => i % 2 === 1).sort();
+  // alle drei gesetzt: nur das Gateway-Token
+  assert.deepEqual(names({ ANTHROPIC_AUTH_TOKEN: "a", CLAUDE_CODE_OAUTH_TOKEN: "b", ANTHROPIC_API_KEY: "c" }), ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
+  // OAuth und API-Key: wie vor der Änderung nur der OAuth-Token
+  assert.deepEqual(names({ CLAUDE_CODE_OAUTH_TOKEN: "b", ANTHROPIC_API_KEY: "c" }), ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  assert.deepEqual(names({ ANTHROPIC_API_KEY: "c" }), ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]);
+  // nie mehr als ein Zugangsdatum
+  for (const env of [{}, { ANTHROPIC_AUTH_TOKEN: "a", ANTHROPIC_API_KEY: "c" }, { CLAUDE_CODE_OAUTH_TOKEN: "b" }]) {
+    assert.equal(names(env).filter((n) => n !== "ANTHROPIC_BASE_URL").length, 1);
+  }
 });
 
 test("redact entfernt auch ANTHROPIC_AUTH_TOKEN aus öffentlichen Texten", () => {
