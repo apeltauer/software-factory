@@ -1001,7 +1001,7 @@ test("factory-report: Issue-Status und Kommentare im Issue-Repository, PR-Kommen
   assert.ok(log.some((l) => l.startsWith(`issue edit 76 -R ${TGT_ISSUE_REPO}`)), log.join("\n"));
   assert.ok(log.some((l) => l.startsWith(`issue comment 76 -R ${TGT_ISSUE_REPO}`)), log.join("\n"));
   assert.ok(log.some((l) => l.startsWith(`pr comment 9 -R ${TGT_WORK_REPO}`)), log.join("\n"));
-  assert.ok(!log.some((l) => l.startsWith("issue ") && l.includes(`-R ${TGT_WORK_REPO}`)), "kein Issue-Aufruf im Ziel-Repository");
+  assert.ok(!log.some((l) => l.startsWith("issue ") && new RegExp(`-R ${TGT_WORK_REPO}( |$)`).test(l)), "kein Issue-Aufruf im Ziel-Repository");
 });
 
 test("factory-report ohne ISSUE_REPO verhält sich wie bisher (alles im selben Repository)", { skip: !jqAvailable && "jq fehlt" }, () => {
