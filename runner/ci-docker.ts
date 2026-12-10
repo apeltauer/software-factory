@@ -34,6 +34,11 @@ type Common = {
   /** Host-Verzeichnis der Testszenarien (nur Prüfung und Abnahme) */
   scenariosDir: string;
   image: string;
+  /**
+   * Ziel-Repository, wenn Code und Pull Request nicht im Issue-Repository `repo` liegen. Nur für den ungeschützten Weg:
+   * `REPO` ist dann das Ziel, `ISSUE_REPO` das Issue-Repository. Ohne Angabe (oder gleich `repo`) sind die Argumente unverändert (T-60).
+   */
+  work?: string;
 };
 
 export type DockerArgsInput =
@@ -92,10 +97,14 @@ export function assertSafeMount(path: string, root: string, what: string) {
  */
 export function buildDockerArgs(i: DockerArgsInput): string[] {
   const branch = `factory/${i.issue}`;
+  const target = i.work && i.work !== i.repo ? i.work : null;
+  need(!target || !i.guarded, "eine geschützte Kette kennt kein Ziel-Repository");
+  need(!target || REPO_RE.test(target), "ungültiges Ziel-Repository");
   const base = [
     "run", "-d", "--name", i.name,
     "--label", "software-factory=1", "--label", `sf.repo=${i.repo}`, "--label", `sf.issue=${i.issue}`,
     "--label", `sf.phase=${i.phase}`, "--label", `sf.mode=${i.mode}`,
+    ...(target ? ["--label", `sf.work=${target}`] : []),
   ];
 
   if (!i.guarded) {
@@ -104,7 +113,7 @@ export function buildDockerArgs(i: DockerArgsInput): string[] {
     return [
       ...base,
       ...i.limits,
-      "-e", `REPO=${i.repo}`, "-e", `ISSUE=${i.issue}`, "-e", `BRANCH=${branch}`,
+      "-e", `REPO=${target ?? i.repo}`, ...(target ? ["-e", `ISSUE_REPO=${i.repo}`] : []), "-e", `ISSUE=${i.issue}`, "-e", `BRANCH=${branch}`,
       "-e", `MODEL=${i.model}`, "-e", `WORKFLOW=${i.workflow}`, "-e", `PHASE=${i.phase}`, "-e", `MODE=${i.mode}`,
       "-e", "GH_TOKEN", "-e", i.authVar, ...extraEnvArgs(i),
       "-v", `${i.workDir}:/work`, ...scenarioMount,

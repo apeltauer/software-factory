@@ -40,11 +40,17 @@ export type Config = {
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
   /** Automatische CI-Selbstkorrektur (Issue #71). Ohne Angabe oder mit mode "off" ändert sich nichts. Auswertung: resolveCiFixConfig in ci-fix.ts */
   ciFix?: CiFixRawConfig;
+  /**
+   * Erlaubte Ziel-Repositories je Issue-Repository (Allowlist). Ein Issue arbeitet nur dann in einem anderen Repository, wenn sein Text eine Zeile
+   * `Ziel-Repository: owner/name` von einer berechtigten Person enthält UND dieses Repository hier für das Issue-Repository eingetragen ist.
+   * Ohne Eintrag läuft alles im eigenen Repository, und ein Issue mit Ziel-Zeile wird abgelehnt (nie im falschen Repository gebaut).
+   */
+  targetRepos?: Record<string, string[]>;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
-type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; guarded?: boolean };
+type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null; author?: { login: string } | null };
+type Container = { name: string; repo: string; /** Repository, in dem Code, Branch und Pull Request liegen (Standard: repo) */ work?: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; guarded?: boolean };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -80,13 +86,34 @@ function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
 }
 
+const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** Prüft die Allowlist der Ziel-Repositories. Ein Fehler ist ein Konfigurationsfehler: der Runner startet nicht, statt still zu erweitern. */
+export function validateTargetRepos(cfg: Pick<Config, "repos" | "targetRepos">): void {
+  const t = cfg.targetRepos;
+  if (t === undefined) return;
+  if (typeof t !== "object" || t === null || Array.isArray(t)) throw new Error("targetRepos muss ein Objekt sein");
+  const lower = (s: string) => s.toLowerCase();
+  const repos = new Set(cfg.repos.map(lower));
+  for (const [issueRepo, targets] of Object.entries(t)) {
+    if (!REPO_NAME.test(issueRepo) || !repos.has(lower(issueRepo))) throw new Error(`targetRepos: ${issueRepo} ist kein konfiguriertes Repository`);
+    if (!Array.isArray(targets) || targets.length === 0) throw new Error(`targetRepos[${issueRepo}] muss eine nicht leere Liste sein`);
+    for (const target of targets) {
+      if (typeof target !== "string" || !REPO_NAME.test(target)) throw new Error(`targetRepos[${issueRepo}]: ungültiges Ziel-Repository`);
+      if (lower(target) === lower(issueRepo)) throw new Error(`targetRepos[${issueRepo}]: das eigene Repository gehört nicht in die Liste`);
+    }
+  }
+}
+
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
-  return {
+  const cfg: Config = {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
   };
+  validateTargetRepos(cfg);
+  return cfg;
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -229,14 +256,100 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && !c.body.includes(TICKET_MARK) && isTrusted(cfg, loginOf(c)));
 }
 
+// ---------- Ziel-Repository (Issue-Repository ≠ Repository mit dem Code) ----------
+// Das Issue (Status, Kommentare, Tickets) bleibt im Issue-Repository. Code, Branch `factory/<n>` und Pull Request liegen im Ziel-Repository.
+// Ein Ziel gilt nur, wenn (1) der Issue-Text eine Zeile `Ziel-Repository: owner/name` enthält, (2) eine berechtigte Person das Issue angelegt hat,
+// (3) das Ziel in `targetRepos` für dieses Issue-Repository steht und (4) der Runner dort schreiben darf. Jede Abweichung lehnt das Issue ab:
+// nie in einem anderen Repository bauen als beabsichtigt, nie auf das eigene Repository zurückfallen.
+
+/** Ergebnis der Zielauflösung: das Repository, in dem gearbeitet wird, oder der Grund der Ablehnung. */
+export type TargetResolution = { work: string } | { error: string };
+
+/** Alle Zeilen `Ziel-Repository: …` des Texts. Eine Zeile, die nicht dem Format entspricht, zählt als ungültiger Eintrag (null). */
+export function targetLines(body: string): (string | null)[] {
+  const found: (string | null)[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (!line.startsWith("Ziel-Repository:")) continue;
+    const m = line.match(/^Ziel-Repository:[ \t]*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)[ \t]*$/);
+    found.push(m ? m[1] : null);
+  }
+  return found;
+}
+
+export function resolveTarget(cfg: Config, repo: string, issue: Issue): TargetResolution {
+  const lines = targetLines(issue.body ?? "");
+  if (lines.length === 0) return { work: repo };
+  if (lines.some((l) => l === null)) return { error: "Die Zeile `Ziel-Repository:` hat nicht das Format `owner/name`." };
+  const distinct = [...new Set((lines as string[]).map((l) => l.toLowerCase()))];
+  if (distinct.length > 1) return { error: "Der Text nennt mehrere verschiedene Ziel-Repositories." };
+  const wanted = (lines as string[])[0];
+  if (wanted.toLowerCase() === repo.toLowerCase()) return { work: repo };
+  if (!isTrusted(cfg, issue.author?.login ?? "")) return { error: "Das Issue stammt nicht von einer berechtigten Person; ein Ziel-Repository wird nicht übernommen." };
+  const allowed = cfg.targetRepos?.[repo] ?? [];
+  const match = allowed.find((a) => a.toLowerCase() === wanted.toLowerCase());
+  if (!match) return { error: `${wanted} ist für ${repo} nicht als Ziel-Repository erlaubt (Allowlist \`targetRepos\` des Runners).` };
+  return { work: match };
+}
+
+export type RepoAccess = { viewerPermission?: string; isArchived?: boolean };
+const accessCache = new Map<string, { at: number; ok: boolean; why: string }>();
+
+/** Darf der Runner im Ziel schreiben? Fail closed: jeder Lesefehler gilt als „nein“. Ergebnis wird kurz gemerkt (Erfolg 5 Min., Fehler 1 Min.). */
+export async function verifyTargetAccess(
+  read: (target: string) => Promise<RepoAccess>, target: string, now = Date.now(), cache = accessCache,
+): Promise<{ ok: boolean; why: string }> {
+  const hit = cache.get(target);
+  if (hit && now - hit.at < (hit.ok ? 300_000 : 60_000)) return { ok: hit.ok, why: hit.why };
+  let result: { ok: boolean; why: string };
+  try {
+    const a = await read(target);
+    if (a.isArchived) result = { ok: false, why: `${target} ist archiviert.` };
+    else if (!["WRITE", "MAINTAIN", "ADMIN"].includes(String(a.viewerPermission))) result = { ok: false, why: `Der Runner darf in ${target} nicht schreiben (Berechtigung: ${a.viewerPermission ?? "unbekannt"}).` };
+    else result = { ok: true, why: "" };
+  } catch { result = { ok: false, why: `Die Berechtigung für ${target} ließ sich nicht prüfen.` }; }
+  cache.set(target, { at: now, ...result });
+  return result;
+}
+
+/** Ordnet jedem freigegebenen Issue sein Arbeits-Repository zu. Abgelehnte Issues erscheinen nicht in der Ergebnisliste (und starten nie). */
+export async function assignTargets(
+  cfg: Config, repo: string, issues: Issue[],
+  deps: { access: (target: string) => Promise<{ ok: boolean; why: string }>; reject: (issue: Issue, why: string) => Promise<void> },
+): Promise<{ issues: Issue[]; work: Map<number, string> }> {
+  const work = new Map<number, string>();
+  const kept: Issue[] = [];
+  for (const issue of issues) {
+    let r = resolveTarget(cfg, repo, issue);
+    if ("work" in r && r.work !== repo) {
+      const a = await deps.access(r.work);
+      if (!a.ok) r = { error: a.why };
+    }
+    if ("error" in r) { await deps.reject(issue, r.error).catch((e) => log("target:reject-error", { repo, issue: issue.number, error: String(e) })); continue; }
+    if (r.work !== repo) work.set(issue.number, r.work);
+    kept.push(issue);
+  }
+  return { issues: kept, work };
+}
+
+const readRepoAccess = async (target: string): Promise<RepoAccess> =>
+  JSON.parse(await gh(["repo", "view", target, "--json", "viewerPermission,isArchived"]));
+
+/** Meldet einmal (nicht bei jedem Durchlauf), dass ein Issue nicht starten darf. */
+async function rejectTarget(repo: string, issue: Issue, why: string) {
+  if (lastFactoryMarker(issue)?.status === "targetrejected") return;
+  await setStage(repo, issue, "rejected");
+  await comment(repo, issue.number, "targetrejected",
+    `### ⛔ Das Ziel-Repository wurde nicht übernommen\n\n${why}\n\nEs wurde nichts gestartet und nichts geändert. Nach der Korrektur (Issue-Text oder Konfiguration des Runners) bitte einen Kommentar schreiben.`);
+}
+
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
-  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent"])); }
+  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent,author"])); }
   catch (e) {
     // Ältere GitHub CLI kennt das Feld "parent" noch nicht
     if (!String(e).includes("parent")) throw e;
     log("gh:no-parent-field", { hint: "GitHub CLI aktualisieren (ab 2.94), sonst werden Sub-Issues nicht erkannt" });
-    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments"]));
+    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,author"]));
   }
 }
 
@@ -477,7 +590,7 @@ export async function reconcileTickets(cfg: Config, repo: string, spec: Issue, b
 }
 
 /** Nach einem Abnahme-Lauf: Nachweise je Ticket festhalten. Verifiziert wird nur mit grünen Checks auf dem gepushten Stand. */
-export async function recordAcceptance(cfg: Config, repo: string, specNumber: number) {
+export async function recordAcceptance(cfg: Config, repo: string, specNumber: number, workRepo = repo) {
   const dir = jobDir(cfg, repo, specNumber);
   const nodes = await fetchTickets(repo, specNumber);
   if (nodes.length === 0) return;
@@ -486,7 +599,7 @@ export async function recordAcceptance(cfg: Config, repo: string, specNumber: nu
   const results = parseAcceptance(acceptance, known);
   if (Object.keys(results).length === 0) return;
   let head = "";
-  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${specNumber}`, "--jq", ".object.sha"])).trim(); } catch {}
+  try { head = (await gh(["api", `repos/${workRepo}/git/ref/heads/factory/${specNumber}`, "--jq", ".object.sha"])).trim(); } catch {}
   const verify = readJobJson(join(dir, "verify.json"));
   const checksOk = verify?.ok === true && Array.isArray(verify.results) && verify.results.length > 0 && !!head && verify.sha === head;
   const state = getTicketState(cfg, repo, specNumber);
@@ -613,7 +726,7 @@ async function listContainers(): Promise<Container[]> {
   for (const name of names) {
     const info = JSON.parse(await docker(["inspect", name]))[0];
     result.push({
-      name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
+      name, repo: info.Config.Labels["sf.repo"], work: info.Config.Labels["sf.work"] || info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
       guarded: info.Config.Labels["sf.guarded"] === "1", // geschützte Kette (CI-Selbstkorrektur): der Host-Pfad der Kette wertet sie aus, nie `finish`
@@ -624,7 +737,7 @@ async function listContainers(): Promise<Container[]> {
   return result;
 }
 
-export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string): string {
+export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, work = repo): string {
   const modeText: Record<Mode, string> = {
     new: "Neuer Lauf",
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
@@ -648,7 +761,10 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
       : `Phase **Abnahme**: Du bist der unabhängige Prüfer für den PR ${prUrl ?? ""}. Ende mit accepted, rework oder (nur in der letzten Runde) unresolved.`;
   return [
     `# Auftrag`,
-    `- Repo: ${repo}`, `- Issue: #${issue.number} (${issue.url})`, `- Branch: factory/${issue.number}`,
+    ...(work === repo
+      ? [`- Repo: ${repo}`]
+      : [`- Issue-Repository (Status, Kommentare, Tickets): ${repo}`, `- Ziel-Repository (Code, Branch, Pull Request): ${work}. Ändere nur dort, nie im Issue-Repository.`]),
+    `- Issue: ${work === repo ? "#" : `${repo}#`}${issue.number} (${issue.url})`, `- Branch: factory/${issue.number}`,
     `- Workflow: ${cfg.workflow} (Beschreibung: /factory/workflows/${cfg.workflow}/workflow.md)`,
     `- Phase: ${phase === "check" ? "Prüfung" : phase === "build" ? "Bau" : "Abnahme"}`,
     `- Modus: ${modeText[mode]}`,
@@ -677,7 +793,32 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
-async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
+/**
+ * Was für den Container eines Laufs gilt. `imageRepo` ist das Repository, dessen `.factory/Dockerfile` das Image bestimmt (das Ziel, nicht das Issue-Repository).
+ * Container und Job-Verzeichnis tragen das Issue-Repository (eindeutig je Repository und Nummer), das Ziel steht zusätzlich als Label `sf.work`.
+ */
+export function launchPlan(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, work: string, dir: string, scen: string, env: AgentEnv = process.env) {
+  return {
+    name: containerName(repo, issue.number),
+    imageRepo: work,
+    input: {
+      guarded: false as const, name: containerName(repo, issue.number), repo, issue: issue.number, phase, mode, model: cfg.model, workflow: cfg.workflow,
+      ...(work !== repo ? { work } : {}),
+      limits: agentLimits(cfg), authVar: agentAuthVar(env), extraEnv: ["ANTHROPIC_BASE_URL"], workDir: dir, scenariosDir: scen,
+    },
+  };
+}
+
+/** Das gemergte Pull-Request-Paar eines Issues: gesucht wird im Ziel-Repository. Bei unklarer Zuordnung wird nichts gefunden (nie geraten). */
+export async function findMergedPr(
+  cfg: Config, repo: string, issue: Issue, find: (repo: string, n: number, state: "open" | "merged" | "all") => Promise<{ headRefOid?: string } | undefined> = findPr,
+) {
+  const target = resolveTarget(cfg, repo, issue);
+  if ("error" in target) return undefined;
+  return find(target.work, issue.number, "merged");
+}
+
+async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, work = repo) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -685,7 +826,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   // tickets.json bleibt bewusst liegen: Meldungen des Agenten überstehen Wiederaufnahme und Neustart
   for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json"]) rmSync(join(dir, f), { force: true });
   const hint = cfg.workflow === "pocock" && phase === "build" ? ticketHint(cfg, repo, issue.number) : "";
-  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra, hint].filter(Boolean).join(". ") || undefined));
+  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra, hint].filter(Boolean).join(". ") || undefined, work));
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
     await comment(repo, issue.number, "claimed",
@@ -703,11 +844,9 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await docker(["rm", "-f", name]).catch(() => {});
   // Die Argumente baut `buildDockerArgs` (ci-docker.ts); `guarded: false` ist der bisherige Weg, Byte für Byte (T-60).
   // Die Werte von GH_TOKEN und dem Claude-Zugang kommen aus der Umgebung, nicht aus der Kommandozeile.
-  await docker(buildDockerArgs({
-    guarded: false, name, repo, issue: issue.number, phase, mode, model: cfg.model, workflow: cfg.workflow,
-    limits: agentLimits(cfg), authVar: agentAuthVar(), extraEnv: ["ANTHROPIC_BASE_URL"], workDir: dir, scenariosDir: scen, image: await imageFor(cfg, repo),
-  }), { GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  const plan = launchPlan(cfg, repo, issue, phase, mode, work, dir, scen);
+  await docker(buildDockerArgs({ ...plan.input, image: await imageFor(cfg, plan.imageRepo) }), { GH_TOKEN: ghToken });
+  log("job:started", { repo, ...(work !== repo ? { work } : {}), issue: issue.number, phase, mode, container: name });
 }
 
 /** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
@@ -746,11 +885,11 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
-  if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
+  if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.work ?? c.repo, c.issue, dir, status.pr);
   const ended = !problem;
   // Abnahme beendet: Nachweise je Ticket festhalten (ein Fehler hier darf den Lauf nicht kippen)
   if (ended && c.phase === "accept" && cfg.workflow === "pocock") {
-    await recordAcceptance(cfg, c.repo, c.issue).catch((e) => log("ticket:record-error", { repo: c.repo, issue: c.issue, error: String(e) }));
+    await recordAcceptance(cfg, c.repo, c.issue, c.work ?? c.repo).catch((e) => log("ticket:record-error", { repo: c.repo, issue: c.issue, error: String(e) }));
   }
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
 
@@ -1061,7 +1200,14 @@ function ciSettingsFor(cfg: Config, repo: string) {
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
   // Sub-Issues von Factory-Specs (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec. Ein einzeln freigegebenes Sub-Issue unter
   // einem Elternteil ohne Factory-Label ist dagegen eine eigene Aufgabe (z. B. L9 unter einem Koordinations-Issue).
-  const issues: Issue[] = await selectTasks(await listOpenIssues(cfg, repo), cfg.label, (p) => readParentLabels(repo, p));
+  const selected: Issue[] = await selectTasks(await listOpenIssues(cfg, repo), cfg.label, (p) => readParentLabels(repo, p));
+  // Ziel-Repository je Issue (Code, Branch, Pull Request). Abgelehnte Issues fallen hier heraus und starten nie; ein laufender Container wird unten gestoppt.
+  const assigned = await assignTargets(cfg, repo, selected, {
+    access: (t) => verifyTargetAccess(readRepoAccess, t),
+    reject: (i, why) => rejectTarget(repo, i, why),
+  });
+  const issues: Issue[] = assigned.issues;
+  const workOf = (n: number) => assigned.work.get(n) ?? repo;
   issues.sort((a, b) => a.number - b.number); // älteste zuerst
   const openNumbers = new Set(issues.map((i) => i.number));
 
@@ -1081,9 +1227,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
-    "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
+    "--json", "number,title,body,url,labels,comments,author", "--limit", "20"]));
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    const mergedPr = await findPr(repo, issue.number, "merged");
+    const mergedPr = await findMergedPr(cfg, repo, issue); // bereits geschlossene Issues: nur die reine Zuordnung, bei Zweifel nichts tun
     if (mergedPr) {
       if (cfg.workflow === "pocock") {
         // Erst die verifizierten Tickets schließen. Schlägt das fehl, bleibt das Issue im Review und der nächste Durchlauf versucht es erneut.
@@ -1119,7 +1265,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
     // Stufe on, F-18: Ein Versuch der Kette ohne Ende (Neustart) ist verloren, nie ein Anlass für einen zweiten Start
-    if ((current === "working" || current === "accepting") && ciSettingsFor(cfg, repo)?.mode === "on") {
+    if ((current === "working" || current === "accepting") && workOf(issue.number) === repo && ciSettingsFor(cfg, repo)?.mode === "on") {
       const handled = await ciWire(cfg).recoverIssue({ repo, issue: issue.number, comments: issue.comments, status: current })
         .catch((e) => { log("ci:recover-error", { repo, issue: issue.number, error: redact(String(e)).slice(0, 200) }); return true; }); // fail-closed: nicht anfassen
       if (handled) continue;
@@ -1139,19 +1285,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       phase = "build";
       mode = marker?.status === "rework" ? "rework" : "retry";                                  // Rückgabe aus der Abnahme oder Job verloren
       lost = mode === "retry";
-      if (mode === "rework") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      if (mode === "rework") prUrl = (await findPr(workOf(issue.number), issue.number, "open"))?.url;
     }
-    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
+    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(workOf(issue.number), issue.number, "open"))?.url; }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
     else if (answered && current === "review") {
-      prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      prUrl = (await findPr(workOf(issue.number), issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
     if (!phase) {
       // Nichts für den bestehenden Ablauf zu tun: Bei Stufe dry-run die CI beobachten. Bei off läuft hier keine Zeile mehr.
-      const ci = current === "review" ? ciSettingsFor(cfg, repo) : null;
+      const ci = current === "review" && workOf(issue.number) === repo ? ciSettingsFor(cfg, repo) : null; // CI-Selbstkorrektur nur im eigenen Repository
       if (ci) {
         const r = await ciReviewStep(ciDeps(cfg, ci.mode === "on" ? ciWire(cfg).live : undefined), ciRuntime, { repo, issue, settings: ci, slotFree: slots.free > 0 });
         if (r.outcome === "decided" && r.started) slots.free--; // die Kette belegt ab jetzt Plätze (laufende Container zählt der nächste Durchlauf)
@@ -1163,18 +1309,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     if (phase === "accept") {
-      if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      if (!prUrl) prUrl = (await findPr(workOf(issue.number), issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
+        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, workOf(issue.number));
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, workOf(issue.number));
     }
     slots.free--;
   }
 
-  await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
+  await syncPreviews(cfg, repo, issues.filter((i) => workOf(i.number) === repo)).catch((e) => log("preview:error", { repo, error: String(e) }));
 }
 
 async function tick(cfg: Config) {
