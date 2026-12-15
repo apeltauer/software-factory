@@ -457,6 +457,26 @@ export class ContentStore {
 
 // ---------- Runner-Zustand (außerhalb von live/) ----------
 
+/**
+ * Transienter Lesefortschritt innerhalb einer angefangenen Zeile. Er lebt nur im Prozess
+ * (nie in der Zustandsdatei) und erlaubt es, je Takt höchstens `maxBytes` zu lesen, ohne
+ * eine längere Zeile am Offset festzuhalten.
+ */
+export type ReadCursor = {
+  /** Datei-Offset, an dem die aktuelle, noch nicht beendete Zeile beginnt. */
+  base: number;
+  /** Datei-Offset, bis zu dem bereits gelesen wurde. */
+  pos: number;
+  /** Gelesene Teilstücke der aktuellen Zeile (nur im Speicher). */
+  parts: Buffer[];
+  /** Gesamtlänge von `parts`. */
+  len: number;
+  /** Zu lange Zeile: Bytes werden bis zum Zeilenende verworfen. */
+  skipping: boolean;
+  skipBytes: number;
+  skipLine: number;
+};
+
 export type RunState = {
   run_id: string;
   /** Run-Metadatum aus dem Header; der Zustand beschreibt den Lauf auch ohne den Ereignisstrom. */
@@ -477,13 +497,15 @@ export type RunState = {
   seq: number;
   open_tools: Record<string, BlockClass>;
   message_usage: Record<string, Record<string, number | null>>;
+  /** Je Quelle (`offset`/`factory_offset`) der Fortschritt einer angefangenen Zeile. */
+  read_cursor?: Record<string, ReadCursor>;
 };
 
 export function freshState(runId: string): RunState {
   return {
     run_id: runId, mode: "", offset: 0, line: 0, epoch: 1, inode: null, invocation_no: 0, step_counter: 0, last_step: null,
     factory_offset: 0, factory_line: 0, factory_epoch: 1, factory_inode: null, bytes_stored: 0,
-    segment: 1, seq: 0, open_tools: {}, message_usage: {},
+    segment: 1, seq: 0, open_tools: {}, message_usage: {}, read_cursor: {},
   };
 }
 
@@ -493,7 +515,8 @@ export function saveState(dir: string, state: RunState) {
   const target = join(dir, `${state.run_id}.json`);
   const tmp = join(dir, `.${state.run_id}.${process.pid}.tmp`);
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o640);
-  try { writeSync(fd, JSON.stringify(state)); fsyncSync(fd); } finally { closeSync(fd); }
+  // Der Lesecursor ist nur ein Laufzeit-Puffer; persistiert werden Offset/Epoche/Zeilennummer.
+  try { writeSync(fd, JSON.stringify({ ...state, read_cursor: undefined })); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(tmp, target);
 }
 
@@ -558,100 +581,104 @@ export function readSource(path: string, state: RunState, opts: ReadOptions = {}
     const inode = Number(st.ino);
     if (state[inodeF] !== null && state[inodeF] !== inode) {
       state[epochF] = (state[epochF] as number) + 1; state[offF] = 0; state[lineF] = 0; result.gap = "rotated";
+      if (state.read_cursor) delete state.read_cursor[offF];
     } else if (st.size < (state[offF] as number)) {
       state[epochF] = (state[epochF] as number) + 1; state[offF] = 0; state[lineF] = 0; result.gap = "truncated";
+      if (state.read_cursor) delete state.read_cursor[offF];
     }
     state[inodeF] = inode;
 
     const startOffset = state[offF] as number;
     if (startOffset >= st.size) { result.eof = true; return result; }
 
-    // Je Takt höchstens `maxBytes` lesen. Eine angefangene Zeile wird trotzdem bis zu ihrem
-    // Zeilenende gelesen (bis `maxLine`), damit das Lesefenster eine längere Zeile nicht
-    // dauerhaft am Offset festhält. Ein Takt endet immer an einer Zeilengrenze.
-    let pos = startOffset;
-    let readBytes = 0;
-    let pending: Buffer[] = [];
-    let pendingLen = 0;
-    // Zeile über `maxLine`: bis zum nächsten Zeilenende verwerfen, genau einmal als
-    // `line_too_large` melden. Erst mit dem Zeilenende wird sie gezählt und der Offset gesetzt.
-    let skipping = false;
-    let skipLineNo = 0;
-    let skipBytes = 0;
+    // Je Takt höchstens `maxBytes` lesen. Eine angefangene Zeile wird über Takte hinweg
+    // fortgesetzt (transienter Cursor, nicht persistiert), damit eine längere Zeile weder das
+    // Lesebudget sprengt noch den Offset dauerhaft festhält.
+    const cursors = (state.read_cursor ??= {});
+    let cursor = cursors[offF];
+    if (!cursor || cursor.base !== startOffset || cursor.pos < startOffset || cursor.pos > st.size) {
+      cursor = { base: startOffset, pos: startOffset, parts: [], len: 0, skipping: false, skipBytes: 0, skipLine: 0 };
+      cursors[offF] = cursor;
+    }
 
-    const emitLine = (buf: Buffer, bytes: number) => {
+    const emitLine = (buf: Buffer) => {
       const lineNo = (state[lineF] as number) + 1;
       state[lineF] = lineNo;
-      if (bytes > maxLine) result.rejections.push({ line: lineNo, reason: "line_too_large", bytes });
-      else result.records.push({ line: lineNo, raw: buf.toString("utf8"), bytes });
+      if (buf.length > maxLine) result.rejections.push({ line: lineNo, reason: "line_too_large", bytes: buf.length });
+      else result.records.push({ line: lineNo, raw: buf.toString("utf8"), bytes: buf.length });
+    };
+    // Eine Zeile ist beendet; ihre Bytes gehören nicht mehr zum Cursor. `pos` bleibt stehen.
+    const finishLine = (base: number) => {
+      cursor!.base = base; cursor!.parts = []; cursor!.len = 0;
+      cursor!.skipping = false; cursor!.skipBytes = 0; cursor!.skipLine = 0;
     };
 
-    while (pos < st.size) {
-      // An einer Zeilengrenze beendet das Budget den Takt; mitten in einer Zeile wird sie
-      // erst abgeschlossen, damit der Offset nicht vor derselben Zeile stehen bleibt.
-      if (!skipping && pendingLen === 0 && readBytes >= maxBytes) break;
-      const want = Math.min(maxBytes, st.size - pos);
+    let readBytes = 0;
+    while (cursor.pos < st.size && readBytes < maxBytes) {
+      const want = Math.min(maxBytes - readBytes, st.size - cursor.pos);
+      if (want <= 0) break;
       const buf = Buffer.alloc(want);
       let got = 0;
-      while (got < want) { const n = readSync(fd, buf, got, want - got, pos + got); if (n <= 0) break; got += n; }
+      while (got < want) { const n = readSync(fd, buf, got, want - got, cursor.pos + got); if (n <= 0) break; got += n; }
       if (got === 0) break;
       const chunk = buf.subarray(0, got);
-      const chunkStart = pos;
-      pos += got;
+      const chunkStart = cursor.pos;
+      cursor.pos += got;
       readBytes += got;
 
       let start = 0;
       while (start < chunk.length) {
         const nl = chunk.indexOf(0x0a, start);
         if (nl === -1) break;
-        if (skipping) {
-          skipBytes += nl - start;
-          state[lineF] = skipLineNo;
-          result.rejections.push({ line: skipLineNo, reason: "line_too_large", bytes: skipBytes });
-          skipping = false;
+        if (cursor.skipping) {
+          cursor.skipBytes += nl - start;
+          state[lineF] = cursor.skipLine;
+          result.rejections.push({ line: cursor.skipLine, reason: "line_too_large", bytes: cursor.skipBytes });
           state[offF] = chunkStart + nl + 1;
           start = nl + 1;
+          finishLine(state[offF] as number);
           continue;
         }
         const segment = chunk.subarray(start, nl);
-        if (pendingLen > 0) {
-          pending.push(segment);
-          const lineBuf = Buffer.concat(pending, pendingLen + segment.length);
-          emitLine(lineBuf, lineBuf.length);
-          pending = [];
-          pendingLen = 0;
+        if (cursor.len > 0) {
+          cursor.parts.push(segment);
+          emitLine(Buffer.concat(cursor.parts, cursor.len + segment.length));
         } else {
-          emitLine(segment, segment.length);
+          emitLine(segment);
         }
         state[offF] = chunkStart + nl + 1; // erst hinter einer vollständigen Zeile
         start = nl + 1;
+        finishLine(state[offF] as number);
       }
 
-      const rest = chunk.subarray(start);
-      // Budget an einer Zeilengrenze erschöpft: der Rest beginnt eine neue Zeile und wird erst
-      // im nächsten Takt gelesen. Läuft die angefangene (oder zu lange) Zeile weiter, wird sie
-      // erst zu Ende gelesen, damit der Offset nicht vor derselben Zeile stehen bleibt.
-      const atLineBoundary = rest.length === 0 || (pendingLen === 0 && start > 0);
-      if (!skipping && atLineBoundary && readBytes >= maxBytes) break;
-      if (rest.length > 0) {
-        if (skipping) {
-          skipBytes += rest.length;
-        } else if (pendingLen + rest.length > maxLine) {
-          // Überschreitet die Zeile das Limit ohne Zeilenende in Sicht: Rest verwerfen.
-          skipLineNo = (state[lineF] as number) + 1;
-          skipBytes = pendingLen + rest.length;
-          pending = [];
-          pendingLen = 0;
-          skipping = true;
+      if (start < chunk.length) {
+        const rest = chunk.subarray(start);
+        if (cursor.skipping) {
+          cursor.skipBytes += rest.length;
+        } else if (cursor.len + rest.length > maxLine) {
+          // Zeile über dem Limit ohne Zeilenende in Sicht: Bytes verwerfen, einmal melden.
+          cursor.skipping = true;
+          cursor.skipLine = (state[lineF] as number) + 1;
+          cursor.skipBytes = cursor.len + rest.length;
+          cursor.parts = [];
+          cursor.len = 0;
         } else {
-          pending.push(rest);
-          pendingLen += rest.length;
+          cursor.parts.push(rest);
+          cursor.len += rest.length;
         }
       }
     }
 
+    // Eine zu lange Zeile, die am Dateiende ohne Zeilenende endet, ist trotzdem zu melden.
+    if (cursor.skipping && cursor.pos >= st.size && (state[offF] as number) < st.size) {
+      state[lineF] = cursor.skipLine;
+      result.rejections.push({ line: cursor.skipLine, reason: "line_too_large", bytes: cursor.skipBytes });
+      state[offF] = st.size;
+      finishLine(st.size);
+    }
+
     // Eine angefangene, noch nicht beendete Zeile bleibt unverarbeitet: der Offset steht
-    // weiterhin auf ihrem Anfang, der nächste Takt liest sie erneut.
+    // weiterhin auf ihrem Anfang, der nächste Takt setzt am Cursor fort.
     result.eof = (state[offF] as number) >= st.size;
     return result;
   } catch {
@@ -756,6 +783,11 @@ export function freshMapper(): MapperState {
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
 
+/** `source_key` eines Ereignisses innerhalb einer Quellzeile; bei mehreren Blöcken mit Blockindex. */
+function blockKey(sourceKey: string, index: number, multipleBlocks = true): string {
+  return multipleBlocks ? `${sourceKey}#${index}` : sourceKey;
+}
+
 /**
  * Ordnet eine Quellzeile (bereits JSON) den Vertrags-Ereignissen zu. Gibt die Ereignisse in
  * Dateireihenfolge zurück. Unbekannte Zeilentypen erzeugen nichts (nichts erfinden).
@@ -842,18 +874,18 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
       if (typeof block.id === "string") rememberTool(mapper, block.id, toolGuardClass(input));
       out.push({
         ...base({ agent_instance_id: agentInstance(ev, "line") }),
-        type: "agent.tool_use", source_key: `${sourceKey}#1`,
+        type: "agent.tool_use", source_key: blockKey(sourceKey, 1),
         payload: {
           ...(typeof block.id === "string" ? { tool_use_id: block.id } : {}),
           ...(typeof block.name === "string" ? { tool_name: block.name } : {}),
           ...(messageId ? { message_id: messageId } : {}),
         },
-        ...(inputText ? { content: ctx.putContent(`${sourceKey}#1`, 0, "tool_input", inputText) } : {}),
+        ...(inputText ? { content: ctx.putContent(blockKey(sourceKey, 1), 0, "tool_input", inputText) } : {}),
       } as EventDraft);
     } else if (bt === "thinking" && isObj(block)) {
       out.push({
         ...base({ agent_instance_id: agentInstance(ev, "line") }),
-        type: "agent.thinking", source_key: `${sourceKey}#1`,
+        type: "agent.thinking", source_key: blockKey(sourceKey, 1),
         payload: {
           ...(typeof block.thinking_duration_ms === "number" ? { duration_ms: block.thinking_duration_ms } : {}),
           ...(messageId ? { message_id: messageId } : {}),
@@ -869,11 +901,11 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
     const content = Array.isArray(message.content) ? message.content : [];
     // Bei mehreren Blöcken einer Zeile trägt jedes Ereignis seinen Blockindex, damit
     // `source_key` je Ereignis eindeutig bleibt (Vertrag §11.4).
-    const multi = content.length > 1;
+    const hasMultipleBlocks = content.length > 1;
     content.forEach((block, index) => {
       if (!isObj(block)) return;
       if (block.type === "text" && typeof block.text === "string") {
-        const key = multi ? `${sourceKey}#${index}` : sourceKey;
+        const key = blockKey(sourceKey, index, hasMultipleBlocks);
         out.push({
           ...base({ agent_instance_id: agentInstance(ev, "line") }),
           type: "agent.prompt", source_key: key,
@@ -893,7 +925,7 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
         // Die Sperre des Aufrufs gilt für sein Ergebnis: der Pfad steht im Aufruf, nicht im Ergebnistext.
         const blockHint = toolUseId ? mapper.open_tools[toolUseId] : undefined;
         if (toolUseId) delete mapper.open_tools[toolUseId];
-        const key = multi ? `${sourceKey}#${index}` : sourceKey;
+        const key = blockKey(sourceKey, index, hasMultipleBlocks);
         const contentObj = text.length > 0
           ? ctx.putContent(key, index, "tool_output", text, blockHint)
           : undefined;

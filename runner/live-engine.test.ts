@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -39,6 +39,19 @@ function runFor(r: Run, opts: Partial<ConstructorParameters<typeof LiveRun>[0]> 
     },
     ...opts,
   });
+}
+
+/** Liest eine Quelle über mehrere Takte, bis sie erschöpft ist. */
+function readAll(path: string, st: ReturnType<typeof freshState>, opts: Parameters<typeof readSource>[2] = {}, calls = 100) {
+  const records: ReturnType<typeof readSource>["records"] = [];
+  const rejections: ReturnType<typeof readSource>["rejections"] = [];
+  for (let i = 0; i < calls; i++) {
+    const res = readSource(path, st, opts);
+    records.push(...res.records);
+    rejections.push(...res.rejections);
+    if (res.eof) break;
+  }
+  return { records, rejections };
 }
 
 const INIT = JSON.stringify({ type: "system", subtype: "init", model: "example-model-1", claude_code_version: "1.0.0-example", session_id: "session-0001", uuid: "u1", written_at: "2026-12-09T12:00:00.000Z" });
@@ -436,14 +449,13 @@ test("Lesefenster: eine Zeile über 1 MB wird vollständig gelesen, die Folgezei
     const st = freshState("01JXRN00000000000000000001");
     const path = join(r.job, "source.jsonl");
     writeFileSync(path, `${"a".repeat(size)}\n{"ok":1}\n`);
-    const res = readSource(path, st);
-    assert.equal(res.records.length, 2, `${size}: Folgezeile fehlt`);
-    assert.equal(res.records[0].line, 1);
-    assert.equal(res.records[0].bytes, size);
-    assert.equal(res.records[1].line, 2);
-    assert.equal(res.records[1].raw, '{"ok":1}');
-    assert.equal(res.rejections.length, 0);
-    assert.equal(res.eof, true);
+    const { records, rejections } = readAll(path, st);
+    assert.equal(records.length, 2, `${size}: Folgezeile fehlt`);
+    assert.equal(records[0].line, 1);
+    assert.equal(records[0].bytes, size);
+    assert.equal(records[1].line, 2);
+    assert.equal(records[1].raw, '{"ok":1}');
+    assert.equal(rejections.length, 0);
     rmSync(r.dir, { recursive: true, force: true });
   }
 });
@@ -454,15 +466,48 @@ test("Lesefenster: eine Zeile über dem 4-MB-Limit ergibt genau ein line_too_lar
   const st = freshState("01JXRN00000000000000000001");
   const path = join(r.job, "source.jsonl");
   writeFileSync(path, `${"a".repeat(size)}\n{"ok":1}\n`);
-  const res = readSource(path, st);
-  assert.equal(res.rejections.length, 1);
-  assert.equal(res.rejections[0].line, 1);
-  assert.equal(res.rejections[0].reason, "line_too_large");
-  assert.equal(res.rejections[0].bytes, size);
-  assert.equal(res.records.length, 1);
-  assert.equal(res.records[0].line, 2);
-  assert.equal(res.records[0].raw, '{"ok":1}');
-  assert.equal(res.eof, true);
+  const { records, rejections } = readAll(path, st);
+  assert.equal(rejections.length, 1);
+  assert.equal(rejections[0].line, 1);
+  assert.equal(rejections[0].reason, "line_too_large");
+  assert.equal(rejections[0].bytes, size);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].line, 2);
+  assert.equal(records[0].raw, '{"ok":1}');
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Lesefenster: je Takt höchstens maxBytes, eine lange Zeile wird über mehrere Takte komplettiert", () => {
+  const r = setup();
+  const st = freshState("01JXRN00000000000000000001");
+  const path = join(r.job, "source.jsonl");
+  writeFileSync(path, `${"a".repeat(4096)}\n{"ok":1}\n`);
+  const first = readSource(path, st, { maxBytes: 1024 });
+  assert.equal(first.records.length, 0, "erster Takt hat die ganze Zeile gelesen");
+  assert.equal(first.eof, false);
+  const rest = readAll(path, st, { maxBytes: 1024 });
+  assert.equal(rest.records.length, 2);
+  assert.equal(rest.records[0].bytes, 4096);
+  assert.equal(rest.records[1].raw, '{"ok":1}');
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Rotation mit angefangener Zeile: der Lesecursor wird verworfen (keine alten Bytes)", () => {
+  const r = setup();
+  const st = freshState("01JXRN00000000000000000001");
+  const path = join(r.job, "source.jsonl");
+  // 1 MiB angefangene Zeile ohne Zeilenende; der Cursor hält die Teilstücke.
+  writeFileSync(path, "a".repeat(1024 * 1024));
+  readSource(path, st);
+  // Neue Datei (neuer Inode) mit anderem Inhalt; ohne Cursor-Reset entstünde ein Mix.
+  const replacement = join(r.job, "replacement.jsonl");
+  writeFileSync(replacement, `${"b".repeat(2 * 1024 * 1024)}\n{"ok":1}\n`);
+  renameSync(replacement, path);
+  const { records } = readAll(path, st);
+  assert.equal(records.length, 2);
+  assert.equal(records[0].bytes, 2 * 1024 * 1024);
+  assert.ok(!records[0].raw.includes("a"), "alter Zeileninhalt ist in die neue Datei geraten");
+  assert.equal(records[1].raw, '{"ok":1}');
   rmSync(r.dir, { recursive: true, force: true });
 });
 

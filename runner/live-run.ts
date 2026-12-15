@@ -290,6 +290,7 @@ export class LiveRun {
    */
   drain(timeoutMs: number = this.opts.drainMs ?? DEFAULT_DRAIN_MS, now: Date = this.clock(), late = false): void {
     const deadline = now.getTime() + Math.max(0, timeoutMs);
+    const cursorPos = (key: string) => this.state.read_cursor?.[key]?.pos ?? 0;
     for (let i = 0; i < 10_000; i++) {
       if (this.clock().getTime() > deadline) {
         this.gap("drain_timeout", now);
@@ -297,9 +298,14 @@ export class LiveRun {
       }
       const before = this.state.offset;
       const beforeFactory = this.state.factory_offset;
+      const beforeClaude = cursorPos("offset");
+      const beforeFactoryCursor = cursorPos("factory_offset");
       // `late` gilt nur für Nachholen nach einem Runner-Ausfall, nicht für den normalen Abschluss.
       this.pump(now, late);
-      const exhausted = this.state.offset === before && this.state.factory_offset === beforeFactory;
+      // Fortschritt heißt: eine Zeile ist fertig (Offset) oder eine angefangene Zeile wurde
+      // weiter gelesen (Cursor). Ein langer Datensatz wird so über mehrere Takte nachgeholt.
+      const exhausted = this.state.offset === before && this.state.factory_offset === beforeFactory
+        && cursorPos("offset") === beforeClaude && cursorPos("factory_offset") === beforeFactoryCursor;
       if (exhausted) return;
     }
     this.gap("drain_timeout", now);
