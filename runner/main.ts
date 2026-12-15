@@ -900,7 +900,10 @@ export async function findMergedPr(
  * `tickets.json` bleibt bewusst liegen: Meldungen des Agenten überstehen Wiederaufnahme und Neustart.
  */
 export function clearRunSources(dir: string) {
-  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl"]) {
+  // `claude.jsonl` und `claude.err` gehören dazu: Der Entrypoint leert sie erst beim Containerstart. Bis dahin liest die
+  // Tail-Schleife sonst die Datei des Vorlaufs und ordnet dessen Ereignisse dem neuen Lauf zu (A3: 208 Ereignisse vor Laufstart).
+  // `finish()` liest beide erst nach dem Lauf, der neue Container legt sie neu an.
+  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl", "claude.jsonl", "claude.err"]) {
     rmSync(join(dir, f), { force: true });
   }
 }

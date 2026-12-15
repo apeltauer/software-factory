@@ -815,6 +815,17 @@ function blockKey(sourceKey: string, index: number, multipleBlocks = true): stri
 }
 
 /**
+ * Schema-Token `^[a-z_]{1,40}$` für `subtype`, `terminal_reason` und `stop_reason`. Die Quelle darf mehr (die synthetische
+ * Zeile des Entrypoints heißt `factory-total`); der Vertrag verlangt nur Kleinbuchstaben und Unterstrich. Fremde Zeichen
+ * werden zu `_`, Unbrauchbares ergibt `undefined`. Gültige Werte bleiben unverändert.
+ */
+export function schemaToken(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const token = value.toLowerCase().replace(/[^a-z_]+/g, "_").slice(0, 40);
+  return /^[a-z_]{1,40}$/.test(token) && /[a-z]/.test(token) ? token : undefined;
+}
+
+/**
  * Ordnet eine Quellzeile (bereits JSON) den Vertrags-Ereignissen zu. Gibt die Ereignisse in
  * Dateireihenfolge zurück. Unbekannte Zeilentypen erzeugen nichts (nichts erfinden).
  */
@@ -886,7 +897,7 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
         ...(model ? { model } : {}),
         ...(typeof message.provider === "string" ? { provider_reported: message.provider } : {}),
         block_type: bt,
-        stop_reason: typeof message.stop_reason === "string" ? message.stop_reason : null,
+        stop_reason: schemaToken(message.stop_reason) ?? null,
         usage_state: usageState(raw),
         ...(raw ? { usage_raw: raw } : {}),
         ...(typeof ev.turn_no === "number" ? { turn_no: ev.turn_no } : {}),
@@ -1071,9 +1082,9 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
       ...base({ agent_instance_id: "unattributed", is_error: ev.is_error === true, synthetic }),
       type: "invocation.result", source_key: sourceKey,
       payload: {
-        ...(typeof ev.subtype === "string" ? { subtype: ev.subtype } : {}),
-        ...(typeof ev.terminal_reason === "string" || ev.terminal_reason === null ? { terminal_reason: ev.terminal_reason } : {}),
-        ...(typeof ev.stop_reason === "string" || ev.stop_reason === null ? { stop_reason: ev.stop_reason } : {}),
+        subtype: schemaToken(ev.subtype) ?? "unknown",
+        ...(ev.terminal_reason === null || schemaToken(ev.terminal_reason) ? { terminal_reason: ev.terminal_reason === null ? null : schemaToken(ev.terminal_reason) } : {}),
+        ...(ev.stop_reason === null || schemaToken(ev.stop_reason) ? { stop_reason: ev.stop_reason === null ? null : schemaToken(ev.stop_reason) } : {}),
         is_error: ev.is_error === true,
         ...(typeof ev.num_turns === "number" || ev.num_turns === null ? { num_turns: ev.num_turns } : {}),
         ...(typeof ev.duration_ms === "number" || ev.duration_ms === null ? { duration_ms: ev.duration_ms } : {}),

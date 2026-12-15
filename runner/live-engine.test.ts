@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONTRACT_VERSION, EventWriter, MAX_SOURCE_LINE_BYTES, contentId, mapBatch, readSource, freshMapper, freshState,
-  saveState, loadState, ulid, writeIdleAlive,
+  saveState, loadState, ulid, writeIdleAlive, schemaToken,
 } from "./live-events.ts";
 import { LiveRun, attachRunId } from "./live-run.ts";
 import { idleHeartbeat, type Config } from "./main.ts";
@@ -655,5 +655,53 @@ test("idleHeartbeat: nur mit live.enabled und ohne aktiven Lauf; ein Strom, lüc
   // Ein Schreibfehler stört den Runner nie: das Ziel ist ein Dateipfad statt eines Verzeichnisses.
   const kaputt = { dataDir: join(r.dir, "live", "events", streams[0], "00000001.jsonl"), live: { enabled: true } } as unknown as Config;
   assert.equal(idleHeartbeat(kaputt, 0), false);
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+// ---------- subtype, terminal_reason, stop_reason: nur ^[a-z_]{1,40}$ (A3: factory-total wurde abgelehnt) ----------
+
+test("schemaToken: gültige Werte bleiben, fremde Zeichen werden zu _, Unbrauchbares entfällt", () => {
+  for (const ok of ["success", "end_turn", "tool_use", "max_turns", "a"]) assert.equal(schemaToken(ok), ok);
+  assert.equal(schemaToken("factory-total"), "factory_total");
+  assert.equal(schemaToken("Error During Execution"), "error_during_execution");
+  assert.equal(schemaToken("A".repeat(60)), "a".repeat(40));
+  for (const nein of ["", "123", "---", 5, null, undefined, {}]) assert.equal(schemaToken(nein as unknown), undefined, String(nein));
+  assert.match(schemaToken("a-b.c d")!, /^[a-z_]{1,40}$/);
+});
+
+test("Ergebniszeile factory-total: subtype wird factory_total, bleibt synthetisch und passt auf das Schema-Muster", () => {
+  const r = setup();
+  const factoryTotal = JSON.stringify({
+    type: "result", subtype: "factory-total", is_error: false, num_turns: 3, duration_ms: 1500, total_cost_usd: 0.5,
+    terminal_reason: "max-turns", stop_reason: "End-Turn", result: "EXAMPLE",
+  });
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, ASSISTANT, factoryTotal].join("\n") + "\n");
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  const result = run.readEvents().find((e) => e.type === "invocation.result")!;
+  const payload = result.payload as Record<string, unknown>;
+  assert.equal(payload.subtype, "factory_total");
+  assert.equal(payload.terminal_reason, "max_turns");
+  assert.equal(payload.stop_reason, "end_turn");
+  assert.equal(payload.synthetic, true);
+  assert.equal(result.synthetic, true);
+  for (const f of ["subtype", "terminal_reason", "stop_reason"]) assert.match(String(payload[f]), /^[a-z_]{1,40}$/, f);
+  assert.equal(run.readEvents().some((e) => e.type === "event.rejected"), false);
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Ergebniszeile ohne brauchbaren subtype: unknown statt eines ungültigen Ereignisses; null bleibt null", () => {
+  const r = setup();
+  const line = JSON.stringify({ type: "result", subtype: "123", is_error: false, terminal_reason: null, stop_reason: null, result: "EXAMPLE" });
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, line].join("\n") + "\n");
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  const payload = run.readEvents().find((e) => e.type === "invocation.result")!.payload as Record<string, unknown>;
+  assert.equal(payload.subtype, "unknown");
+  assert.equal(payload.terminal_reason, null);
+  assert.equal(payload.stop_reason, null);
+  assert.equal(payload.synthetic, false);
   rmSync(r.dir, { recursive: true, force: true });
 });
