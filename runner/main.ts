@@ -14,6 +14,8 @@ import { buildDockerArgs } from "./ci-docker.ts";
 import { createLiveRuntime } from "./ci-live.ts";
 import { createRerunRuntime } from "./ci-rerun.ts";
 import { createWire, recoverWireAtStart, type WireHost } from "./ci-wire.ts";
+import { ulid } from "./live-events.ts";
+import { LiveRun, attachRunId } from "./live-run.ts";
 
 export type Config = {
   repos: string[];
@@ -46,6 +48,12 @@ export type Config = {
    * Ohne Eintrag läuft alles im eigenen Repository, und ein Issue mit Ziel-Zeile wird abgelehnt (nie im falschen Repository gebaut).
    */
   targetRepos?: Record<string, string[]>;
+  /**
+   * Live-Monitoring (L9, E-2). Standard: aus. Der Runner schreibt dann bereinigte, versionierte
+   * Ereignisse unter `<dataDir>/live/` und den Beobachtungszustand unter `<dataDir>/live-state/`.
+   * `LIVE_ENABLED=false` lässt das bisherige Verhalten unverändert (AK-W1/AK-B5).
+   */
+  live?: { enabled?: boolean; contentMaxBytes?: number; runContentLimit?: number; tickMs?: number; drainMs?: number };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -717,6 +725,49 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
 
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
+
+// ---------- Live-Monitoring (L9/E-2), standardmäßig aus ----------
+
+const liveRuns = new Map<string, LiveRun>();
+const liveEnabled = (cfg: Config) => cfg.live?.enabled === true;
+// Ein `stream_id` je Runner-Start; alle Läufe dieses Prozesses teilen ihm (lückenlose seq).
+let liveStreamId: string | null = null;
+const liveStream = () => (liveStreamId ??= ulid());
+
+/** Bekannte Geheimnisse, die Stufe 1 zusätzlich zu den Mustern vollständig sperrt. */
+function liveKnownSecrets(cfg: Config): string[] {
+  return [
+    process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN,
+    process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password,
+  ].filter((v): v is string => typeof v === "string" && v.length > 0);
+}
+
+/** Startet Beobachtung und Ereignisstrom für einen gerade gestarteten Container. */
+function startLiveRun(cfg: Config, repo: string, issue: number, phase: Phase, mode: Mode, dir: string, name: string) {
+  if (!liveEnabled(cfg)) return;
+  try {
+    const live = new LiveRun({
+      jobDir: dir,
+      liveDir: join(cfg.dataDir, "live"),
+      stateDir: join(cfg.dataDir, "live-state"),
+      header: {
+        run_id: ulid(), stream_id: liveStream(), repo, issue, phase, mode,
+        workflow: cfg.workflow, model_configured: cfg.model,
+      },
+      knownSecrets: liveKnownSecrets(cfg),
+      maxContentBytes: cfg.live?.contentMaxBytes,
+      runContentLimit: cfg.live?.runContentLimit,
+      tickMs: cfg.live?.tickMs,
+      drainMs: cfg.live?.drainMs,
+      log,
+    });
+    live.start();
+    live.startTail();
+    liveRuns.set(name, live);
+  } catch (e) {
+    log("live:start-error", { repo, issue, error: String(e) });
+  }
+}
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
@@ -846,6 +897,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   // Die Werte von GH_TOKEN und dem Claude-Zugang kommen aus der Umgebung, nicht aus der Kommandozeile.
   const plan = launchPlan(cfg, repo, issue, phase, mode, work, dir, scen);
   await docker(buildDockerArgs({ ...plan.input, image: await imageFor(cfg, plan.imageRepo) }), { GH_TOKEN: ghToken });
+  startLiveRun(cfg, repo, issue.number, phase, mode, dir, name);
   log("job:started", { repo, ...(work !== repo ? { work } : {}), issue: issue.number, phase, mode, container: name });
 }
 
@@ -887,6 +939,20 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.work ?? c.repo, c.issue, dir, status.pr);
   const ended = !problem;
+
+  // Live-Monitoring: letzten Rest drainen, dann den Lebenszyklus abschließen. Ein Fehler hier darf den Lauf nicht kippen.
+  const live = liveRuns.get(c.name) ?? null;
+  const liveRunId = live?.runId ?? null;
+  if (live) {
+    try {
+      if (!reason) live.finish({ exitCode: c.exitCode, status: status.status ?? null, ended });
+      else if (/zeitlimit/i.test(reason)) live.abort("timeout");
+      else live.abort("stopped_by_runner");
+    } catch (e) { log("live:finish-error", { repo: c.repo, issue: c.issue, error: String(e) }); }
+    liveRuns.delete(c.name);
+    if (liveRunId) rmSync(join(cfg.dataDir, "live-state", `${liveRunId}.json`), { force: true });
+  }
+
   // Abnahme beendet: Nachweise je Ticket festhalten (ein Fehler hier darf den Lauf nicht kippen)
   if (ended && c.phase === "accept" && cfg.workflow === "pocock") {
     await recordAcceptance(cfg, c.repo, c.issue, c.work ?? c.repo).catch((e) => log("ticket:record-error", { repo: c.repo, issue: c.issue, error: String(e) }));
@@ -903,20 +969,20 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   try {
     const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
-    writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
+    writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify(attachRunId({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
       turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail,
-    }, null, 2));
+    }, liveRunId), null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
   const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
-  appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
+  appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify(attachRunId({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
     turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
-  }) + "\n");
+  }, liveRunId)) + "\n");
 
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
@@ -1214,6 +1280,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
+    try { liveRuns.get(c.name)?.abort("stopped_by_runner"); } catch (e) { log("live:abort-error", { error: String(e) }); }
+    liveRuns.delete(c.name);
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
     slots.free++;
@@ -1238,6 +1306,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       }
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
+      // Vor dem Löschen des Job-Verzeichnisses den Rest drainen (auch wenn kein finish() mehr kam).
+      const lingering = liveRuns.get(containerName(repo, issue.number));
+      if (lingering) {
+        try { lingering.drain(); } catch (e) { log("live:drain-error", { repo, issue: issue.number, error: String(e) }); }
+        lingering.stopTail();
+        liveRuns.delete(containerName(repo, issue.number));
+      }
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
@@ -1340,6 +1415,13 @@ async function tick(cfg: Config) {
       }
     } catch (e) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
+    }
+  }
+  // Verschwundene Container: ein laufender Beobachter ohne Container ist ein verlorener Lauf.
+  for (const [name, live] of liveRuns) {
+    if (!containers.some((c) => c.name === name)) {
+      try { live.lost("container_missing"); } catch (e) { log("live:lost-error", { error: String(e) }); }
+      liveRuns.delete(name);
     }
   }
   containers = (await listContainers()).filter((c) => c.running);

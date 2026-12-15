@@ -1,0 +1,1 @@
+{"type": "system", "subtype": "vcs_state_changed", "branch": "example-branch", "cwd": "/example/workspace", "kind": "branch_changed", "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000001001", "written_at": "2026-12-09T12:00:01.000Z"}

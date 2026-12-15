@@ -1,0 +1,3 @@
+{"kind": "tickets_created", "written_at": "2026-12-09T12:00:00.000Z", "tickets": [{"number": 1, "title": "Example ticket alpha"}, {"number": 2, "title": "Example ticket beta"}, {"number": 3, "title": "Example ticket gamma"}]}
+{"kind": "ticket_started", "written_at": "2026-12-09T12:00:01.000Z", "ticket_number": 1}
+{"kind": "ticket_finished", "written_at": "2026-12-09T12:00:02.000Z", "ticket_number": 1}

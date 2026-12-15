@@ -1,0 +1,1549 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://software-factory.invalid/live-events/v1/event.schema.json",
+  "title": "Live-Monitoring Ereignisvertrag v1.0 (Schreibprofil)",
+  "description": "Allowlist der Engine-Ausgabe. Nicht deklarierte Felder sind nicht zulässig (Vertrag Abschnitt 8).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "event_id",
+    "stream_id",
+    "seq",
+    "type",
+    "provenance",
+    "source_key",
+    "observed_at",
+    "late",
+    "synthetic",
+    "is_error",
+    "payload"
+  ],
+  "properties": {
+    "v": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "event_id": {
+      "$ref": "#/$defs/ulid"
+    },
+    "stream_id": {
+      "$ref": "#/$defs/ulid"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "run.started",
+        "run.finished",
+        "run.aborted",
+        "run.lost",
+        "run.queued",
+        "run.paused",
+        "run.resumed",
+        "invocation.started",
+        "invocation.result",
+        "step.changed",
+        "workflow.tickets_created",
+        "ticket.started",
+        "ticket.finished",
+        "agent.prompt",
+        "agent.message",
+        "agent.tool_use",
+        "agent.tool_result",
+        "agent.thinking",
+        "subagent.started",
+        "subagent.progress",
+        "subagent.finished",
+        "stream.other",
+        "error.rate_limit",
+        "error.usage_limit",
+        "error.timeout",
+        "error.connection",
+        "error.agent_aborted",
+        "source.gap",
+        "event.rejected",
+        "source.alive",
+        "segment.closed",
+        "provider.generation_link"
+      ]
+    },
+    "provenance": {
+      "type": "string",
+      "enum": ["runner", "agent_stream", "management"]
+    },
+    "source_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "observed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "occurred_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "x-status": "provisional"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "phase": {
+      "type": "string",
+      "enum": ["check", "build", "accept"]
+    },
+    "mode": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "run_id": {
+      "$ref": "#/$defs/ulid"
+    },
+    "invocation_no": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "agent_instance_id": {
+      "type": "string",
+      "pattern": "^(main|agent:[0-9a-f]{17}|tool:[A-Za-z0-9_.:-]{1,128}|unattributed)$"
+    },
+    "late": {
+      "type": "boolean"
+    },
+    "synthetic": {
+      "type": "boolean"
+    },
+    "is_error": {
+      "type": "boolean"
+    },
+    "error_class": {
+      "type": "string",
+      "enum": ["code", "configuration", "infrastructure", "resource_limit", "unclassified"]
+    },
+    "error_type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.]{0,59}$"
+    },
+    "payload": {
+      "type": "object"
+    },
+    "content": {
+      "$ref": "#/$defs/content"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "not": {
+              "enum": ["source.alive", "segment.closed", "source.gap", "event.rejected"]
+            }
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "required": ["repo", "issue", "phase", "mode", "run_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "run.started",
+              "run.finished",
+              "run.aborted",
+              "run.lost",
+              "run.queued",
+              "run.paused",
+              "run.resumed"
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "const": "runner"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "is_error": {
+            "const": true
+          }
+        },
+        "required": ["is_error"]
+      },
+      "then": {
+        "required": ["error_class"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_run_started"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.finished"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_run_finished"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.finished"
+          },
+          "payload": {
+            "properties": {
+              "lifecycle": {
+                "const": "failed"
+              }
+            },
+            "required": ["lifecycle"]
+          }
+        },
+        "required": ["type", "payload"]
+      },
+      "then": {
+        "required": ["error_class"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.aborted"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_run_aborted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "run.lost"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_run_lost"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": ["run.queued", "run.paused", "run.resumed"]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_empty"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "invocation.started",
+              "invocation.result",
+              "step.changed",
+              "workflow.tickets_created",
+              "ticket.started",
+              "ticket.finished"
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "const": "agent_stream"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": ["invocation.started", "invocation.result"]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "required": ["invocation_no", "session_id", "agent_instance_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "invocation.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_invocation_started"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "invocation.result"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_invocation_result"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "step.changed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_step_changed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "workflow.tickets_created"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_workflow_tickets_created"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "ticket.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_ticket_started"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "ticket.finished"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_ticket_finished"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "agent.prompt",
+              "agent.message",
+              "agent.tool_use",
+              "agent.tool_result",
+              "agent.thinking"
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "const": "agent_stream"
+          }
+        },
+        "required": ["invocation_no", "session_id", "agent_instance_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "agent.prompt"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_agent_prompt"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "agent.message"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_agent_message"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "agent.tool_use"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_agent_tool_use"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "agent.tool_result"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_agent_tool_result"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "agent.thinking"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_agent_thinking"
+          },
+          "content": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "subagent.started",
+              "subagent.progress",
+              "subagent.finished",
+              "stream.other"
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "const": "agent_stream"
+          }
+        },
+        "required": ["invocation_no", "session_id", "agent_instance_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "subagent.started"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_subagent_started"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "subagent.progress"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_subagent_progress"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "subagent.finished"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_subagent_finished"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "stream.other"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_stream_other"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "error.rate_limit",
+              "error.usage_limit",
+              "error.timeout",
+              "error.connection",
+              "error.agent_aborted"
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "required": ["is_error", "error_class"],
+        "properties": {
+          "is_error": {
+            "const": true
+          },
+          "content": {
+            "properties": {
+              "kind": {
+                "const": "error_text"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "enum": [
+              "error.rate_limit",
+              "error.timeout",
+              "error.connection",
+              "error.agent_aborted"
+            ]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_error_no_retry"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "error.usage_limit"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_error_usage_limit"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "source.gap"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_source_gap"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "event.rejected"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_event_rejected"
+          },
+          "content": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "source.alive"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_empty"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "segment.closed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_segment_closed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "provider.generation_link"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payload_provider_generation_link"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "ulid": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "payload_empty": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "payload_run_started": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workflow", "model_configured"],
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model_configured": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      }
+    },
+    "payload_run_finished": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lifecycle", "exit_code", "result", "result_provenance"],
+      "properties": {
+        "lifecycle": {
+          "type": "string",
+          "enum": ["finished", "failed"]
+        },
+        "exit_code": {
+          "type": ["integer", "null"]
+        },
+        "result": {
+          "type": ["string", "null"],
+          "enum": [
+            "approved",
+            "question",
+            "rejected",
+            "failed",
+            "accepting",
+            "review",
+            "working",
+            null
+          ]
+        },
+        "result_provenance": {
+          "type": "string",
+          "enum": ["agent_status_file", "runner"]
+        }
+      }
+    },
+    "payload_run_aborted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": ["timeout", "stopped_by_runner", "shutdown", "limit"]
+        }
+      }
+    },
+    "payload_run_lost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": ["container_missing", "state_inconsistent"]
+        }
+      }
+    },
+    "model_usage_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model"],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "provider_reported": {
+          "type": ["string", "null"],
+          "maxLength": 60
+        },
+        "usage_raw": {
+          "$ref": "#/$defs/usage_raw"
+        },
+        "cost_usd_control": {
+          "type": ["number", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "payload_invocation_started": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_configured", "no_init"],
+      "properties": {
+        "model_configured": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "model_reported": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "claude_code_version": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "no_init": {
+          "type": "boolean"
+        }
+      }
+    },
+    "payload_invocation_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subtype", "is_error", "synthetic"],
+      "properties": {
+        "subtype": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,40}$"
+        },
+        "terminal_reason": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z_]{1,40}$"
+        },
+        "stop_reason": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z_]{1,40}$"
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "num_turns": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "duration_api_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "total_cost_usd": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "usage_raw": {
+          "$ref": "#/$defs/usage_raw"
+        },
+        "model_usage": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/model_usage_item"
+          }
+        },
+        "synthetic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "payload_step_changed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step"],
+      "properties": {
+        "step": {
+          "type": "string",
+          "enum": ["architecture", "implementing", "verifying"],
+          "x-status": "provisional"
+        },
+        "previous_step": {
+          "type": ["string", "null"],
+          "enum": ["architecture", "implementing", "verifying", null],
+          "x-status": "provisional"
+        }
+      }
+    },
+    "ticket_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "title"],
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      }
+    },
+    "payload_workflow_tickets_created": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tickets"],
+      "properties": {
+        "tickets": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/ticket_item"
+          }
+        }
+      }
+    },
+    "payload_ticket_started": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ticket_number"],
+      "properties": {
+        "ticket_number": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "payload_ticket_finished": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ticket_number"],
+      "properties": {
+        "ticket_number": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "agent_message_id": {
+      "type": "string",
+      "pattern": "^msg_[A-Za-z0-9_-]{1,80}$"
+    },
+    "opaque_tool_use_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "payload_agent_prompt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_uuid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "is_synthetic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "payload_agent_message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id", "model", "block_type", "usage_state"],
+      "properties": {
+        "message_id": {
+          "$ref": "#/$defs/agent_message_id"
+        },
+        "request_id": {
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9_.:-]{1,100}$"
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "provider_reported": {
+          "type": ["string", "null"],
+          "maxLength": 60
+        },
+        "block_type": {
+          "type": "string",
+          "enum": ["text", "thinking", "tool_use", "other"]
+        },
+        "stop_reason": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z_]{1,40}$"
+        },
+        "usage_state": {
+          "type": "string",
+          "enum": ["reported", "partial", "missing"],
+          "x-status": "provisional"
+        },
+        "usage_raw": {
+          "$ref": "#/$defs/usage_raw"
+        },
+        "turn_no": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "payload_agent_tool_use": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool_use_id", "tool_name"],
+      "properties": {
+        "tool_use_id": {
+          "$ref": "#/$defs/opaque_tool_use_id"
+        },
+        "tool_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_:.-]{1,60}$"
+        },
+        "message_id": {
+          "$ref": "#/$defs/agent_message_id"
+        }
+      }
+    },
+    "payload_agent_tool_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool_use_id", "is_error"],
+      "properties": {
+        "tool_use_id": {
+          "$ref": "#/$defs/opaque_tool_use_id"
+        },
+        "is_error": {
+          "type": ["boolean", "null"]
+        },
+        "output_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "permission_decision": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,40}$"
+        }
+      }
+    },
+    "payload_agent_thinking": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "estimated_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "estimated_tokens_delta": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "duration_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "lines_coalesced": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "message_id": {
+          "$ref": "#/$defs/agent_message_id"
+        }
+      }
+    },
+    "subagent_usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "tool_uses": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "payload_subagent_started": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id"],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tool_use_id": {
+          "$ref": "#/$defs/opaque_tool_use_id"
+        },
+        "task_type": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,40}$"
+        },
+        "subagent_type": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,60}$",
+          "x-status": "provisional"
+        },
+        "is_backgrounded": {
+          "type": "boolean"
+        },
+        "spawn_depth": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "payload_subagent_progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id"],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tool_use_id": {
+          "$ref": "#/$defs/opaque_tool_use_id"
+        },
+        "last_tool_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_:.-]{1,60}$"
+        },
+        "usage": {
+          "$ref": "#/$defs/subagent_usage"
+        }
+      }
+    },
+    "payload_subagent_finished": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "status"],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tool_use_id": {
+          "$ref": "#/$defs/opaque_tool_use_id"
+        },
+        "status": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,30}$"
+        },
+        "duration_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "usage": {
+          "$ref": "#/$defs/subagent_usage"
+        }
+      }
+    },
+    "payload_stream_other": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subtype"],
+      "properties": {
+        "subtype": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,40}$"
+        }
+      }
+    },
+    "retry_at": {
+      "description": "RFC 3339 UTC; nur belegte Anbieterzeitpunkte, nie geschaetzt.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "http_status": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599
+    },
+    "payload_error_no_retry": {
+      "description": "Fehlerpayload; retry_at ist nur bei error.usage_limit zulaessig.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "http_status": {
+          "$ref": "#/$defs/http_status"
+        }
+      }
+    },
+    "payload_error_usage_limit": {
+      "description": "retry_at nur, wenn der Anbieter einen Zeitpunkt nennt (nie geschaetzt).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retry_at": {
+          "$ref": "#/$defs/retry_at"
+        },
+        "http_status": {
+          "$ref": "#/$defs/http_status"
+        }
+      }
+    },
+    "source_gap_reason": {
+      "type": "string",
+      "enum": [
+        "truncated",
+        "rotated",
+        "not_regular_file",
+        "size_limit",
+        "runner_restart",
+        "overload",
+        "drain_timeout"
+      ]
+    },
+    "payload_source_gap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/source_gap_reason"
+        },
+        "lines_skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": [
+        "invalid_json",
+        "not_an_object",
+        "incomplete_line",
+        "line_too_large",
+        "schema_violation",
+        "unknown_type",
+        "unsupported_version",
+        "seq_gap",
+        "source_key_conflict",
+        "content_missing",
+        "content_id_invalid"
+      ]
+    },
+    "payload_event_rejected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason_code"],
+      "properties": {
+        "reason_code": {
+          "$ref": "#/$defs/reason_code"
+        },
+        "segment": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "line_from": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "line_to": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "payload_segment_closed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segment"],
+      "properties": {
+        "segment": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "payload_provider_generation_link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id", "provider_generation_id", "rule"],
+      "properties": {
+        "message_id": {
+          "$ref": "#/$defs/agent_message_id"
+        },
+        "provider_generation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "rule": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "content_kind": {
+      "type": "string",
+      "enum": [
+        "prompt",
+        "message_text",
+        "tool_input",
+        "tool_description",
+        "tool_output",
+        "error_text",
+        "ticket_title",
+        "task_description",
+        "task_summary"
+      ]
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["content_id", "kind", "bytes_original", "bytes_stored", "state"],
+      "properties": {
+        "content_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "kind": {
+          "$ref": "#/$defs/content_kind"
+        },
+        "bytes_original": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_stored": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
+        "state": {
+          "type": "string",
+          "enum": ["stored", "truncated", "blocked", "omitted"]
+        },
+        "block_class": {
+          "type": "string",
+          "enum": ["secret_pattern", "path_rule", "env_dump", "uncertain"]
+        },
+        "preview": {
+          "type": "string",
+          "maxLength": 2048
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "blocked"
+              }
+            },
+            "required": ["state"]
+          },
+          "then": {
+            "required": ["block_class"],
+            "properties": {
+              "bytes_stored": {
+                "const": 0
+              },
+              "preview": false
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["block_class"]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "blocked"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "usage_raw": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-status": "provisional",
+      "properties": {
+        "input_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "cache_creation_input_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "cache_read_input_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "ephemeral_1h_input_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "ephemeral_5m_input_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "reasoning_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "thinking_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "total_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "web_search_requests": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "web_fetch_requests": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

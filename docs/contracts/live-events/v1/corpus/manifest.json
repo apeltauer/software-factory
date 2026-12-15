@@ -1,0 +1,963 @@
+{
+  "cases": [
+    {
+      "id": "type_run.started",
+      "file": "events/run_started.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_run.finished",
+      "file": "events/run_finished.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_run.aborted",
+      "file": "events/run_aborted.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_run.lost",
+      "file": "events/run_lost.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "reserved_run_queued",
+      "file": "events/reserved_run_queued.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "run_aborted",
+      "file": "events/run_aborted.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "run_lost",
+      "file": "events/run_lost.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "run_failed_with_error_class",
+      "file": "events/run_failed.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "observed_at_same_tick",
+      "file": "events/observed_at_same_tick.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "late_event",
+      "file": "events/late_event.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "schema_missing_required",
+      "file": "events/schema_missing_required.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "schema_wrong_type",
+      "file": "events/schema_wrong_type.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "schema_extra_field",
+      "file": "events/schema_extra_field.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "type_invocation.started",
+      "file": "events/invocation_started.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_invocation.result",
+      "file": "events/invocation_result.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_step.changed",
+      "file": "events/step_changed.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_workflow.tickets_created",
+      "file": "events/workflow_tickets_created.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_ticket.started",
+      "file": "events/ticket_started.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_ticket.finished",
+      "file": "events/ticket_finished.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "run_single_invocation",
+      "file": "golden/run_single_invocation.events.jsonl",
+      "source": "source/run_single_invocation.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "run_pocock_three_invocations",
+      "file": "golden/run_pocock_three_invocations.events.jsonl",
+      "source": "source/run_pocock_three_invocations.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Drei Aufrufe je Datei sind im Befund nicht beobachtet (B); Quelltext Q, Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "invocation_no_2_and_3",
+      "file": "events/invocation_no_2_and_3.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Mehrere Aufrufe je Datei sind im Befund nicht beobachtet (B); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "result_absent_running",
+      "file": "golden/result_absent_running.events.jsonl",
+      "source": "source/result_absent_running.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "result_with_model_usage",
+      "file": "events/result_with_model_usage.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Tokenwerte wurden nicht erhoben (O); zwei Modelle und Kontrollkosten erfunden.",
+      "observed": false
+    },
+    {
+      "id": "synthetic_factory_total",
+      "file": "events/synthetic_factory_total.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-total wurde im Befund nicht beobachtet (O); Zeile erfunden.",
+      "observed": false
+    },
+    {
+      "id": "tickets_created_three",
+      "file": "events/tickets_created_three.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "ticket_started_finished",
+      "file": "events/ticket_started_finished.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "tickets_not_reported",
+      "file": "events/tickets_not_reported.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Normalfall ohne factory-events.jsonl; keine Ticket-Ereignisse (Q/S).",
+      "observed": false
+    },
+    {
+      "id": "factory_events_valid",
+      "file": "factory-events/factory_events_valid.jsonl",
+      "schema": "factory-events",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "factory_events_invalid_line",
+      "file": "factory-events/factory_events_invalid_line.jsonl",
+      "schema": "factory-events",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation",
+      "synthetic_note": "factory-events.jsonl ist auf dem VPS nicht beobachtet (Q/S); Fehlerzeile erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_agent.prompt",
+      "file": "events/agent_prompt.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_agent.message",
+      "file": "events/agent_message.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_agent.tool_use",
+      "file": "events/agent_tool_use.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_agent.tool_result",
+      "file": "events/agent_tool_result.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_agent.thinking",
+      "file": "events/agent_thinking.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "message_multi_line_same_id",
+      "file": "golden/message_multi_line_same_id.events.jsonl",
+      "source": "source/message_multi_line_same_id.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "message_blocks_text_thinking_tool_use",
+      "file": "golden/message_blocks_text_thinking_tool_use.events.jsonl",
+      "source": "source/message_blocks_text_thinking_tool_use.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "message_only_tool_use",
+      "file": "golden/message_only_tool_use.events.jsonl",
+      "source": "source/message_only_tool_use.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "request_id_gen_form",
+      "file": "golden/request_id_gen_form.events.jsonl",
+      "source": "source/request_id_gen_form.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "no_turn_no",
+      "file": "golden/no_turn_no.events.jsonl",
+      "source": "source/no_turn_no.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "turn_no_explicit",
+      "file": "golden/turn_no_explicit.events.jsonl",
+      "source": "source/turn_no_explicit.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "main_agent_explicit_null_parent",
+      "file": "golden/main_agent_explicit_null_parent.events.jsonl",
+      "source": "source/main_agent_explicit_null_parent.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "missing_parent_not_main",
+      "file": "golden/missing_parent_not_main.events.jsonl",
+      "source": "source/missing_parent_not_main.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "user_text_synthetic",
+      "file": "golden/user_text_synthetic.events.jsonl",
+      "source": "source/user_text_synthetic.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "tool_result_is_error_absent",
+      "file": "golden/tool_result_is_error_absent.events.jsonl",
+      "source": "source/tool_result_is_error_absent.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "tool_result_content_list",
+      "file": "golden/tool_result_content_list.events.jsonl",
+      "source": "source/tool_result_content_list.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "tool_pairing_open",
+      "file": "golden/tool_pairing_open.events.jsonl",
+      "source": "source/tool_pairing_open.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "tool_result_without_use",
+      "file": "golden/tool_result_without_use.events.jsonl",
+      "source": "source/tool_result_without_use.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "replay_same_source_key",
+      "file": "golden/replay_same_source_key.events.jsonl",
+      "source": "source/replay_same_source_key.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "source_key_conflict",
+      "file": "events/source_key_conflict.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "source_key_conflict"
+    },
+    {
+      "id": "epoch_after_truncate",
+      "file": "golden/epoch_after_truncate.events.jsonl",
+      "source": "source/epoch_after_truncate.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "multi_event_suffix",
+      "file": "golden/multi_event_suffix.events.jsonl",
+      "source": "source/multi_event_suffix.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "forbidden_source_fields_not_copied",
+      "file": "golden/forbidden_source_fields_not_copied.events.jsonl",
+      "source": "source/forbidden_source_fields_not_copied.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "message_usage_missing",
+      "file": "golden/message_usage_missing.events.jsonl",
+      "source": "source/message_usage_missing.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "message_usage_partial",
+      "file": "golden/message_usage_partial.events.jsonl",
+      "source": "source/message_usage_partial.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "message_usage_reported",
+      "file": "golden/message_usage_reported.events.jsonl",
+      "source": "source/message_usage_reported.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "usage_ints_zero_is_missing",
+      "file": "golden/usage_ints_zero_is_missing.events.jsonl",
+      "source": "source/usage_ints_zero_is_missing.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "usage_cache_nested_flattened",
+      "file": "golden/usage_cache_nested_flattened.events.jsonl",
+      "source": "source/usage_cache_nested_flattened.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "provider_deepseek_openrouter_ids",
+      "file": "golden/provider_deepseek_openrouter_ids.events.jsonl",
+      "source": "source/provider_deepseek_openrouter_ids.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "provider_anthropic_ids",
+      "file": "golden/provider_anthropic_ids.events.jsonl",
+      "source": "source/provider_anthropic_ids.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "tool_id_format_call_dash_uuid_with_suffix",
+      "file": "golden/tool_id_format_call_dash_uuid_with_suffix.events.jsonl",
+      "source": "source/tool_id_format_call_dash_uuid_with_suffix.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "timestamp_rewind",
+      "file": "golden/timestamp_rewind.events.jsonl",
+      "source": "source/timestamp_rewind.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "thinking_no_timestamp",
+      "file": "golden/thinking_no_timestamp.events.jsonl",
+      "source": "source/thinking_no_timestamp.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "thinking_tokens_no_time_no_agent",
+      "file": "golden/thinking_tokens_no_time_no_agent.events.jsonl",
+      "source": "source/thinking_tokens_no_time_no_agent.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "thinking_coalesced",
+      "file": "golden/thinking_coalesced.events.jsonl",
+      "source": "source/thinking_coalesced.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "usage_strings_rejected",
+      "file": "events/usage_strings_rejected.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "usage_raw_unknown_key",
+      "file": "events/usage_raw_unknown_key.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "occurred_at_absent",
+      "file": "events/occurred_at_absent.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Zeitformat der Quelle wurde nicht erhoben (O); occurred_at erfunden bzw. weggelassen und nicht als beobachtet gef\u00fchrt.",
+      "observed": false
+    },
+    {
+      "id": "occurred_at_present",
+      "file": "events/occurred_at_present.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Zeitformat der Quelle wurde nicht erhoben (O); occurred_at erfunden bzw. weggelassen und nicht als beobachtet gef\u00fchrt.",
+      "observed": false
+    },
+    {
+      "id": "type_subagent.started",
+      "file": "golden/type_subagent.started.events.jsonl",
+      "source": "source/type_subagent.started.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_subagent.progress",
+      "file": "golden/type_subagent.progress.events.jsonl",
+      "source": "source/type_subagent.progress.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_subagent.finished",
+      "file": "golden/type_subagent.finished.events.jsonl",
+      "source": "source/type_subagent.finished.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_stream.other",
+      "file": "golden/type_stream.other.events.jsonl",
+      "source": "source/type_stream.other.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "main_and_subagent",
+      "file": "golden/main_and_subagent.events.jsonl",
+      "source": "source/main_and_subagent.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "subagent_agent_id_and_parent",
+      "file": "golden/subagent_agent_id_and_parent.events.jsonl",
+      "source": "source/subagent_agent_id_and_parent.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "subagent_task_lines",
+      "file": "golden/subagent_task_lines.events.jsonl",
+      "source": "source/subagent_task_lines.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "task_run_id_not_copied",
+      "file": "golden/task_run_id_not_copied.events.jsonl",
+      "source": "source/task_run_id_not_copied.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "stream_other_tool_progress",
+      "file": "golden/stream_other_tool_progress.events.jsonl",
+      "source": "source/stream_other_tool_progress.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "stream_other_rate_limit_event",
+      "file": "golden/stream_other_rate_limit_event.events.jsonl",
+      "source": "source/stream_other_rate_limit_event.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Eine tats\u00e4chliche Ratenbegrenzung (status != allowed) wurde nicht beobachtet (O); die Zeile ist synthetisch.",
+      "observed": false
+    },
+    {
+      "id": "stream_other_task_updated",
+      "file": "golden/stream_other_task_updated.events.jsonl",
+      "source": "source/stream_other_task_updated.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "task_updated-Details (task_id, patch.status, patch.is_backgrounded) werden nach Auslegung A nicht \u00fcbernommen und nicht als beobachtet gef\u00fchrt.",
+      "observed": false
+    },
+    {
+      "id": "stream_other_background_tasks_changed",
+      "file": "golden/stream_other_background_tasks_changed.events.jsonl",
+      "source": "source/stream_other_background_tasks_changed.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "stream_other_vcs_state_changed",
+      "file": "golden/stream_other_vcs_state_changed.events.jsonl",
+      "source": "source/stream_other_vcs_state_changed.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "stream_other_code_change_published",
+      "file": "golden/stream_other_code_change_published.events.jsonl",
+      "source": "source/stream_other_code_change_published.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_error.rate_limit",
+      "file": "events/error_rate_limit.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_error.usage_limit",
+      "file": "events/error_usage_limit_no_time.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_error.timeout",
+      "file": "events/error_timeout.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_error.connection",
+      "file": "events/error_connection.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_error.agent_aborted",
+      "file": "events/error_agent_aborted.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "type_source.gap",
+      "file": "events/source_gap.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_event.rejected",
+      "file": "events/event_rejected.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_source.alive",
+      "file": "events/source_alive.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "type_segment.closed",
+      "file": "events/segment_closed.jsonl",
+      "profile": "writer",
+      "expect": "valid"
+    },
+    {
+      "id": "error_rate_limit",
+      "file": "events/error_rate_limit.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "error_usage_limit_with_retry_at",
+      "file": "events/error_usage_limit_with_retry_at.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "error_usage_limit_no_time",
+      "file": "events/error_usage_limit_no_time.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "error_timeout",
+      "file": "events/error_timeout.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "error_connection",
+      "file": "events/error_connection.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "error_agent_aborted",
+      "file": "events/error_agent_aborted.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "error_text_only_in_content",
+      "file": "events/error_text_only_in_content.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Fehlerzeilen wurden auf dem VPS nicht beobachtet (O); Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "invalid_json",
+      "file": "events/invalid_json.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "invalid_json"
+    },
+    {
+      "id": "not_an_object",
+      "file": "events/not_an_object.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "not_an_object"
+    },
+    {
+      "id": "incomplete_line",
+      "file": "events/incomplete_line.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "incomplete_line",
+      "closed_segment": true
+    },
+    {
+      "id": "line_too_large_8kb",
+      "file": "events/line_too_large_8kb.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "line_too_large"
+    },
+    {
+      "id": "source_line_too_large_4mb_marker",
+      "file": "events/source_line_too_large_4mb_marker.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Quellzeile ueber 4 MB wurde nicht beobachtet (O); Metadatenmarker erfunden, keine 4-MB-Datei im Repository.",
+      "observed": false
+    },
+    {
+      "id": "payload_extra_field",
+      "file": "events/payload_extra_field.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "unknown_type",
+      "file": "events/unknown_type.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "unknown_type"
+    },
+    {
+      "id": "unsupported_version",
+      "file": "events/unsupported_version.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "unsupported_version"
+    },
+    {
+      "id": "seq_gap",
+      "file": "events/seq_gap.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "seq_gap"
+    },
+    {
+      "id": "reader_unknown_field",
+      "file": "events/reader_unknown_field.jsonl",
+      "profile": "reader",
+      "expect": "valid",
+      "writer_expect": "invalid",
+      "reason_code": "schema_violation"
+    },
+    {
+      "id": "reserved_provider_generation_link",
+      "file": "events/reserved_provider_generation_link.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Reservierter Typ, in 1.0 nicht erzeugt; Werte erfunden.",
+      "observed": false
+    },
+    {
+      "id": "content_stored",
+      "file": "golden/content_stored.events.jsonl",
+      "source": "source/content_stored.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Inhaltswerte erfunden; Struktur nach Befund (tool_result).",
+      "observed": false
+    },
+    {
+      "id": "content_truncated",
+      "file": "golden/content_truncated.events.jsonl",
+      "source": "source/content_truncated.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Inhaltswerte erfunden; gekuerzter Inhalt zeigt Anfang und Ende.",
+      "observed": false
+    },
+    {
+      "id": "content_blocked_secret",
+      "file": "golden/content_blocked_secret.events.jsonl",
+      "source": "source/content_blocked_secret.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Blockentscheidung erfunden; kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "content_blocked_path_rule",
+      "file": "golden/content_blocked_path_rule.events.jsonl",
+      "source": "source/content_blocked_path_rule.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Blockentscheidung erfunden; kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "content_blocked_env_dump",
+      "file": "golden/content_blocked_env_dump.events.jsonl",
+      "source": "source/content_blocked_env_dump.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Blockentscheidung erfunden; kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "content_blocked_uncertain",
+      "file": "golden/content_blocked_uncertain.events.jsonl",
+      "source": "source/content_blocked_uncertain.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Blockentscheidung erfunden; kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "content_omitted_run_limit",
+      "file": "golden/content_omitted_run_limit.events.jsonl",
+      "source": "source/content_omitted_run_limit.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Run-Grenze 50 MB erreicht; Inhalt nicht gespeichert, erfunden.",
+      "observed": false
+    },
+    {
+      "id": "tool_output_preview_is_tail",
+      "file": "golden/tool_output_preview_is_tail.events.jsonl",
+      "source": "source/tool_output_preview_is_tail.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Vorschau zeigt bei tool_output das Ende (letzte 2 048 Bytes).",
+      "observed": false
+    },
+    {
+      "id": "content_id_invalid",
+      "file": "events/content_id_invalid.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "content_id_invalid",
+      "synthetic_note": "Wert erfunden; content_id ist absichtlich kein 32-Hex-Wert.",
+      "observed": false
+    },
+    {
+      "id": "content_missing",
+      "file": "events/content_missing.jsonl",
+      "profile": "writer",
+      "expect": "invalid",
+      "reason_code": "content_missing",
+      "synthetic_note": "Es gibt absichtlich keine Inhaltsdatei zu diesem content_id.",
+      "observed": false
+    },
+    {
+      "id": "secret_openrouter_like",
+      "file": "golden/secret_openrouter_like.events.jsonl",
+      "source": "source/secret_openrouter_like.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_github_like",
+      "file": "golden/secret_github_like.events.jsonl",
+      "source": "source/secret_github_like.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_bearer_like",
+      "file": "golden/secret_bearer_like.events.jsonl",
+      "source": "source/secret_bearer_like.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_jwt_like",
+      "file": "golden/secret_jwt_like.events.jsonl",
+      "source": "source/secret_jwt_like.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_url_credentials",
+      "file": "golden/secret_url_credentials.events.jsonl",
+      "source": "source/secret_url_credentials.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_pem_marker",
+      "file": "golden/secret_pem_marker.events.jsonl",
+      "source": "source/secret_pem_marker.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_key_value_pair",
+      "file": "golden/secret_key_value_pair.events.jsonl",
+      "source": "source/secret_key_value_pair.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_json_form",
+      "file": "golden/secret_json_form.events.jsonl",
+      "source": "source/secret_json_form.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false
+    },
+    {
+      "id": "secret_passes_stage1_blocked_stage2",
+      "file": "golden/secret_passes_stage1_blocked_stage2.events.jsonl",
+      "source": "source/secret_passes_stage1_blocked_stage2.jsonl",
+      "profile": "writer",
+      "expect": "valid",
+      "synthetic_note": "Kuenstliches Geheimnis (EXAMPLE-NOT-A-SECRET); Stufe 2 sperrt, kein Inhalt gespeichert.",
+      "observed": false,
+      "stage1": "pass",
+      "stage2": "blocked"
+    }
+  ]
+}

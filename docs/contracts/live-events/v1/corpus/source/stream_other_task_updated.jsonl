@@ -1,0 +1,1 @@
+{"type": "system", "subtype": "task_updated", "task_id": "task-EXAMPLE0120", "patch": {"status": "completed", "is_backgrounded": true, "end_time": "2026-12-09T12:00:09.000Z"}, "run_id": "01JXTASK000000000000000120", "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000801", "written_at": "2026-12-09T12:00:01.000Z"}
