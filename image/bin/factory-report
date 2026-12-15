@@ -14,6 +14,9 @@
 #                   Pocock-Workflow: --tickets-file <nachweise.json> mit den Nachweisen je Ticket (siehe factory-ticket acceptance).
 #                   Bei accepted Pflicht, wenn die Spec offene Tickets hat.
 # Immer:            factory-report failed    "<Grund>"
+# Nur lokal:        factory-report ticket-start <nr>   (hängt {"kind":"ticket_started",…} an $FACTORY_WORK/factory-events.jsonl)
+#                   factory-report ticket-done  <nr>   (hängt {"kind":"ticket_finished",…} an $FACTORY_WORK/factory-events.jsonl)
+#                   Kein gh, kein status.json/result.json; gleiches Verhalten im Dateimodus.
 set -euo pipefail
 
 STAGE="${1:-}"; SUMMARY="${2:-}"
@@ -28,6 +31,25 @@ while [ $# -gt 0 ]; do
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
+
+# Lokale Ticket-Meldungen (E-3.1/#174): nur an `${FACTORY_WORK:-/work}/factory-events.jsonl`,
+# kein gh, kein Label, kein status.json/result.json. Gilt im normalen Weg und im Dateimodus,
+# deshalb hier vor dem geschützten Block (der im Dateimodus früh zurückkehrt).
+case "$STAGE" in
+  ticket-start|ticket-done)
+    TICKET="${SUMMARY:-}"
+    [[ "$TICKET" =~ ^0*[1-9][0-9]*$ ]] || {
+      echo "$STAGE braucht eine Ticketnummer >= 1" >&2; exit 2;
+    }
+    TICKET=$(printf '%s' "$TICKET" | sed -E 's/^0+//')
+    KIND=ticket_finished; [ "$STAGE" = "ticket-start" ] && KIND=ticket_started
+    EVENTS="${FACTORY_WORK:-/work}/factory-events.jsonl"
+    mkdir -p "$(dirname "$EVENTS")"
+    jq -nc --arg kind "$KIND" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson nr "$TICKET" \
+      '{kind:$kind, written_at:$at, ticket_number:$nr}' >> "$EVENTS"
+    echo "Gemeldet: $STAGE $TICKET"
+    exit 0 ;;
+esac
 
 STEP=""; UNRESOLVED=false
 case "$STAGE" in

@@ -141,6 +141,76 @@ reported_end() {
   return 1
 }
 
+# #175 (E-3.2): Nach erfolgreichem /to-tickets die erzeugten Tickets als genau eine Zeile melden.
+# Quelle ist die strukturierte JSON-Abfrage der Sub-Issues (number/title), nie eine Textableitung aus
+# Ausgaben, Commits oder Branches. Grenzen aus E-1: höchstens 100 Tickets, Titel 1–120 Zeichen,
+# number Integer ≥ 1, Zeile ≤ 4096 Bytes. Fehler der Abfrage schreiben keine Zeile („nicht gemeldet“)
+# und lassen den Job nie scheitern.
+write_tickets_created() {
+  local issue=$1 repo=$2 dir="${3:-${FACTORY_WORK:-/work}}"
+  local query='[.subIssues.nodes // [] | .[] | select((.number|type)=="number" and (.number|floor)==.number and .number>=1) | {number: .number, title: ((.title // "")|tostring)} | select(.title != "") | .title |= .[0:120]] | .[0:100]'
+  local raw total
+  if ! raw=$(gh issue view "$issue" -R "$repo" --json subIssues --jq "$query" 2>/dev/null); then
+    log "Ticketliste nicht gemeldet: subIssues-Abfrage fehlgeschlagen"
+    return 0
+  fi
+  if [ -z "$raw" ]; then
+    log "Ticketliste nicht gemeldet: leere Abfrage"
+    return 0
+  fi
+  if ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$raw" || ! total=$(jq 'length' <<<"$raw" 2>/dev/null); then
+    log "Ticketliste nicht gemeldet: ungültige Abfrageausgabe"
+    return 0
+  fi
+  case "$total" in
+    ''|*[!0-9]*) log "Ticketliste nicht gemeldet: ungültige Abfrageausgabe"; return 0 ;;
+  esac
+  if [ "$total" -eq 0 ]; then
+    log "Ticketliste nicht gemeldet: keine Tickets"
+    return 0
+  fi
+  local written_at line
+  if ! written_at=$(date -u +%Y-%m-%dT%H:%M:%SZ); then
+    log "Ticketliste nicht gemeldet: Zeitstempel fehlgeschlagen"
+    return 0
+  fi
+  line=$(jq -c --arg at "$written_at" '{kind:"tickets_created", written_at:$at, tickets:.}' <<<"$raw" 2>/dev/null) || {
+    log "Ticketliste nicht gemeldet: Zeile konnte nicht gebaut werden"; return 0;
+  }
+  # 4096-Byte-Grenze der Quelle: Tickets von hinten kürzen, bis die Zeile passt (weiter schema-gültig).
+  while [ "$total" -gt 0 ] && [ "$(printf '%s' "$line" | wc -c)" -gt 4096 ]; do
+    total=$((total - 1))
+    line=$(jq -c --arg at "$written_at" --argjson n "$total" '{kind:"tickets_created", written_at:$at, tickets:(.[0:$n])}' <<<"$raw" 2>/dev/null) || {
+      log "Ticketliste nicht gemeldet: Zeile konnte nicht gekürzt werden"; return 0;
+    }
+  done
+  if [ "$total" -eq 0 ] || [ "$(printf '%s' "$line" | wc -c)" -gt 4096 ]; then
+    log "Ticketliste nicht gemeldet: Zeile überschreitet 4096 Bytes"
+    return 0
+  fi
+  # Wie factory-report: das Verzeichnis kann fehlen (z. B. eigener FACTORY_WORK); ein Fehler schreibt keine Zeile.
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    log "Ticketliste nicht gemeldet: Verzeichnis nicht anlegbar"
+    return 0
+  fi
+  if ! printf '%s\n' "$line" >> "$dir/factory-events.jsonl" 2>/dev/null; then
+    log "Ticketliste nicht gemeldet: Datei nicht schreibbar"
+    return 0
+  fi
+  log "Ticketliste gemeldet: $total Tickets"
+  return 0
+}
+
+# Zeile nur nach erfolgreichem /to-tickets (CODE 0) und ohne gemeldeten Endstand (Rückfrage/Fehler).
+# Im geschützten Pfad (GUARDED=1/Dateimodus) gibt es keinen gh-Aufruf und keine Zeile (#175).
+maybe_write_tickets_created() {
+  local code=$1
+  [ "${FACTORY_REPORT_MODE:-}" = file ] && return 0
+  if [ "$code" -ne 0 ]; then return 0; fi
+  if reported_end; then return 0; fi
+  write_tickets_created "$2" "$3" "${4:-${FACTORY_WORK:-/work}}"
+}
+
 # Anweisungen eines Schritts mit den Werten dieses Laufs
 step_text() { sed -e 's/\$FACTORY_DEFAULT_BRANCH/'"$DEFAULT_BRANCH"'/g' -e 's|\$ISSUE_REPO_PREFIX|'"$ISSUE_REPO_PREFIX"'|g' -e 's|#\$ISSUE|'"$ISSUE_REF"'|g' -e 's/\$ISSUE/'"$ISSUE"'/g' "/factory/workflows/$WORKFLOW/steps/$1.md"; }
 
@@ -160,6 +230,8 @@ if [ "$WORKFLOW" = "pocock" ] && [ "$PHASE" = "build" ]; then
 $(step_text to-tickets)
 
 $(cat /work/prompt.md)"; CODE=$?
+      # #175: Direkt nach dem erfolgreichen /to-tickets melden, bevor Schritt 2 startet. Nie im geschützten Pfad.
+      maybe_write_tickets_created "$CODE" "$ISSUE" "$ISSUE_REPO" "${FACTORY_WORK:-/work}"
     fi
     if [ $CODE -eq 0 ] && ! reported_end; then
       log "Schritt 2: /implement-spec"
