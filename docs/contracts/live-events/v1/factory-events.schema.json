@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://software-factory.invalid/live-events/v1/factory-events.schema.json",
+  "title": "factory-events.jsonl Zeilenschema v1.0 (Quelle E-3)",
+  "description": "Allowlist je Zeile der Quelle factory-events.jsonl (Vertrag Abschnitt 11.9). Nicht deklarierte Felder sind nicht zulässig; eine Zeile ist höchstens 4096 Bytes lang (Laengenpruefung im Test).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "written_at"],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": ["tickets_created", "ticket_started", "ticket_finished"]
+    },
+    "written_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "tickets": {
+      "$ref": "#/$defs/tickets"
+    },
+    "ticket_number": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "tickets_created"
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["tickets"],
+        "properties": {
+          "ticket_number": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["ticket_started", "ticket_finished"]
+          }
+        },
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["ticket_number"],
+        "properties": {
+          "tickets": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "tickets": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/ticket_item"
+      }
+    },
+    "ticket_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "title"],
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      }
+    }
+  }
+}

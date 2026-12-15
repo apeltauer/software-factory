@@ -1,0 +1,1 @@
+{"type": "system", "subtype": "code_change_published", "action": "published", "identifier": "example-change-1", "provider": "example-provider", "repo": "example-org/example-repo", "url": "https://example.invalid/change/1", "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000001101", "written_at": "2026-12-09T12:00:01.000Z"}

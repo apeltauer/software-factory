@@ -1,0 +1,1 @@
+{"type": "system", "subtype": "task_progress", "task_id": "task-EXAMPLE0111", "tool_use_id": "call_EXAMPLE0111", "last_tool_name": "example_tool", "usage": {"duration_ms": 1200, "tool_uses": 3, "total_tokens": 250}, "description": "EXAMPLE progress description", "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000111", "written_at": "2026-12-09T12:00:01.000Z"}

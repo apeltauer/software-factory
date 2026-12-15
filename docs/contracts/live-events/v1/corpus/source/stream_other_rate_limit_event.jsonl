@@ -1,0 +1,1 @@
+{"type": "rate_limit_event", "rate_limit_info": {"status": "blocked", "rateLimitType": "five_hour", "resetsAt": 1733750000, "isUsingOverage": false, "overageStatus": "disabled"}, "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000701", "written_at": "2026-12-09T12:00:01.000Z"}

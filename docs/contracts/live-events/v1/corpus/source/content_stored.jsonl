@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "model": "example-model-1", "claude_code_version": "1.0.0-example", "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000001", "written_at": "2026-12-09T12:00:00.000Z"}
+{"type": "user", "uuid": "00000000-0000-4000-8000-000000000002", "session_id": "session-0001", "timestamp": "2026-12-09T12:00:01.000Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_EXAMPLE2001", "is_error": false, "content": "EXAMPLE stored tool output\n"}]}, "parent_tool_use_id": null}

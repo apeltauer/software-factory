@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "model": "example-model-1", "claude_code_version": "1.0.0-example", "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000001", "written_at": "2026-12-09T12:00:00.000Z"}
+{"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 40, "estimated_tokens_delta": 8, "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000002"}

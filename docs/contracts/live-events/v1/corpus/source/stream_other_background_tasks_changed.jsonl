@@ -1,0 +1,1 @@
+{"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "task-EXAMPLE0121", "description": "EXAMPLE task description", "status": "completed", "is_backgrounded": false, "type": "task"}], "session_id": "session-0001", "uuid": "00000000-0000-4000-8000-000000000901", "written_at": "2026-12-09T12:00:01.000Z"}
