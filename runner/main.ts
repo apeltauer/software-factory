@@ -14,7 +14,7 @@ import { buildDockerArgs } from "./ci-docker.ts";
 import { createLiveRuntime } from "./ci-live.ts";
 import { createRerunRuntime } from "./ci-rerun.ts";
 import { createWire, recoverWireAtStart, type WireHost } from "./ci-wire.ts";
-import { ulid } from "./live-events.ts";
+import { SOURCE_ALIVE_MS, ulid, writeIdleAlive } from "./live-events.ts";
 import { LiveRun, attachRunId } from "./live-run.ts";
 
 export type Config = {
@@ -734,6 +734,30 @@ const liveEnabled = (cfg: Config) => cfg.live?.enabled === true;
 let liveStreamId: string | null = null;
 const liveStream = () => (liveStreamId ??= ulid());
 
+/**
+ * Herzschlag im Leerlauf (L9, Spec 6.6): Ohne laufenden Auftrag kommt kein `source.alive` aus einer Tail-Schleife.
+ * Dann schreibt der Runner selbst alle `SOURCE_ALIVE_MS` eines in den gemeinsamen Strom, sonst zeigt das Management
+ * im Leerlauf "Engine-Daten veraltet". Läuft ein Auftrag, sendet dessen Tail-Schleife das Lebenszeichen; hier nichts doppelt.
+ * Fehler hier dürfen den Runner nie stören.
+ */
+export function idleHeartbeat(cfg: Config, activeRuns: number, now?: Date): boolean {
+  if (!liveEnabled(cfg) || activeRuns > 0) return false;
+  try {
+    writeIdleAlive({ liveDir: join(cfg.dataDir, "live"), streamId: liveStream() }, now);
+    return true;
+  } catch (e) {
+    log("live:alive-error", { error: String(e) });
+    return false;
+  }
+}
+
+function startIdleHeartbeat(getCfg: () => Config) {
+  const beat = () => { idleHeartbeat(getCfg(), liveRuns.size); };
+  beat();
+  const timer = setInterval(beat, SOURCE_ALIVE_MS);
+  (timer as { unref?: () => void }).unref?.();
+}
+
 /** Bekannte Geheimnisse, die Stufe 1 zusätzlich zu den Mustern vollständig sperrt. */
 function liveKnownSecrets(cfg: Config): string[] {
   return [
@@ -876,7 +900,10 @@ export async function findMergedPr(
  * `tickets.json` bleibt bewusst liegen: Meldungen des Agenten überstehen Wiederaufnahme und Neustart.
  */
 export function clearRunSources(dir: string) {
-  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl"]) {
+  // `claude.jsonl` und `claude.err` gehören dazu: Der Entrypoint leert sie erst beim Containerstart. Bis dahin liest die
+  // Tail-Schleife sonst die Datei des Vorlaufs und ordnet dessen Ereignisse dem neuen Lauf zu (A3: 208 Ereignisse vor Laufstart).
+  // `finish()` liest beide erst nach dem Lauf, der neue Container legt sie neu an.
+  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl", "claude.jsonl", "claude.err"]) {
     rmSync(join(dir, f), { force: true });
   }
 }
@@ -1469,6 +1496,7 @@ async function main() {
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
   });
+  if (!once) startIdleHeartbeat(() => cfg);
   while (true) {
     try {
       cfg = loadConfig();

@@ -55,10 +55,11 @@ test("writeJobFile ersetzt einen Symlink, statt in sein Ziel zu schreiben", () =
 
 test("clearRunSources entfernt die Quellen des Vorlaufs, tickets.json bleibt", () => {
   const d = tmp();
-  const files = ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl", "tickets.json"];
+  const files = ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl", "claude.jsonl", "claude.err", "tickets.json"];
   for (const f of files) writeFileSync(join(d, f), "x");
   clearRunSources(d);
-  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl"]) {
+  // claude.jsonl/claude.err: sonst liest die Tail-Schleife vor dem Containerstart die Datei des Vorlaufs (A3: 208 Altereignisse).
+  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl", "claude.jsonl", "claude.err"]) {
     assert.ok(!existsSync(join(d, f)), `${f} entfernt`);
   }
   assert.ok(existsSync(join(d, "tickets.json")), "tickets.json bleibt liegen");
