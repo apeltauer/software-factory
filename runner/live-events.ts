@@ -62,6 +62,12 @@ export type EventDraft = {
   occurred_at?: string;
   /** Stream-weites Ereignis ohne Run-Bezug (`source.alive`, `segment.closed`): keine Run-Felder. */
   streamWide?: boolean;
+  /** Run-Kontext je Ereignis; nötig, wenn mehrere Läufe einen Stream teilen. */
+  repo?: string;
+  issue?: number;
+  phase?: string;
+  mode?: string;
+  run_id?: string;
 };
 
 export type Event = EventDraft & {
@@ -262,9 +268,9 @@ export function decideContent(opts: {
     const head = headBytes(text, budget.previewBytes);
     const tail = tailBytes(text, budget.previewBytes);
     const stored = headBytes(head + tail, Math.min(budget.previewBytes * 2, budget.maxBytes));
-    const preview = kind === "tool_output"
-      ? `${headBytes(text, Math.floor(budget.previewBytes / 2))}\n\n...\n${tailBytes(text, Math.floor(budget.previewBytes / 2))}`
-      : `${headBytes(text, Math.floor(budget.previewBytes / 2))}\n\n...\n${tailBytes(text, Math.floor(budget.previewBytes / 2))}`;
+    // Gekürzte Inhalte zeigen Anfang und Ende mit sichtbarem Kürzungsmarker.
+    const half = Math.floor(budget.previewBytes / 2);
+    const preview = `${headBytes(text, half)}\n\n...\n${tailBytes(text, half)}`;
     return {
       content: { ...base, bytes_stored: byteLen(stored), state: "truncated", preview: headBytes(preview, budget.previewBytes) },
       store: stored,
@@ -346,11 +352,16 @@ export class EventWriter {
     };
     if (draft.occurred_at) e.occurred_at = draft.occurred_at;
     if (draft.streamWide) return e as never;
-    if (h.repo) e.repo = h.repo;
-    if (h.issue) e.issue = h.issue;
-    if (h.phase) e.phase = h.phase;
-    if (h.mode) e.mode = h.mode;
-    if (h.run_id) e.run_id = h.run_id;
+    const repo = draft.repo ?? h.repo;
+    const issue = draft.issue ?? h.issue;
+    const phase = draft.phase ?? h.phase;
+    const mode = draft.mode ?? h.mode;
+    const runId = draft.run_id ?? h.run_id;
+    if (repo) e.repo = repo;
+    if (issue) e.issue = issue;
+    if (phase) e.phase = phase;
+    if (mode) e.mode = mode;
+    if (runId) e.run_id = runId;
     if (draft.invocation_no !== undefined) e.invocation_no = draft.invocation_no;
     if (draft.session_id !== undefined) e.session_id = draft.session_id;
     if (draft.agent_instance_id !== undefined) e.agent_instance_id = draft.agent_instance_id;
@@ -373,7 +384,7 @@ export class EventWriter {
   private closeSegment(now: Date) {
     // `segment.closed` wird nicht gespeichert, sondern markiert nur den Abschluss des Segments.
     const draft: EventDraft = {
-      type: "segment.closed", provenance: "runner",
+      type: "segment.closed", provenance: "runner", streamWide: true,
       source_key: `${this.header.stream_id}:${this.seq + 1}`,
       payload: { segment: String(this.segment).padStart(8, "0") },
     };
@@ -389,6 +400,19 @@ export class EventWriter {
   }
 
   get seqNo() { return this.seq; }
+}
+
+const sharedWriters = new Map<string, EventWriter>();
+
+/**
+ * Ein Ereignisschreiber je `(liveDir, stream_id)`. Ein `stream_id` entsteht je Runner-Start;
+ * mehrere gleichzeitig laufende Läufe teilen ihm und damit die lückenlose `seq`.
+ */
+export function sharedEventWriter(opts: WriterOptions): EventWriter {
+  const key = `${opts.liveDir}\u0000${opts.header.stream_id}`;
+  let writer = sharedWriters.get(key);
+  if (!writer) { writer = new EventWriter(opts); sharedWriters.set(key, writer); }
+  return writer;
 }
 
 // ---------- Inhaltsdateien ----------
@@ -527,13 +551,10 @@ export function readSource(path: string, state: RunState, opts: ReadOptions = {}
       const lineBytes = chunk.subarray(start, i);
       const lineNo = (state[lineF] as number) + 1;
       state[lineF] = lineNo;
-      const absStart = offset + start;
-      const absEnd = offset + i + 1;
       if (lineBytes.length > maxLine) result.rejections.push({ line: lineNo, reason: "line_too_large", bytes: lineBytes.length });
       else result.records.push({ line: lineNo, raw: lineBytes.toString("utf8"), bytes: lineBytes.length });
       start = i + 1;
-      state[offF] = absEnd; // erst hinter einer vollständigen Zeile
-      void absStart;
+      state[offF] = offset + i + 1; // erst hinter einer vollständigen Zeile
     }
     if (start < chunk.length) {
       // Unvollständige letzte Zeile: nicht lesen, nicht als verarbeitet markieren.
@@ -802,6 +823,7 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
       duration_ms: numOrNull(usage.duration_ms), tool_uses: numOrNull(usage.tool_uses), total_tokens: numOrNull(usage.total_tokens),
     } : undefined;
     if (subtype === "task_started") {
+      const description = typeof ev.prompt === "string" ? ev.prompt : typeof ev.description === "string" ? ev.description : null;
       out.push({
         ...base({ agent_instance_id: agentInstance(ev, "task") }),
         type: "subagent.started", source_key: sourceKey,
@@ -813,6 +835,7 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
           ...(typeof ev.is_backgrounded === "boolean" ? { is_backgrounded: ev.is_backgrounded } : {}),
           ...(typeof ev.spawn_depth === "number" ? { spawn_depth: ev.spawn_depth } : {}),
         },
+        ...(description ? { content: ctx.putContent(sourceKey, 0, "task_description", description) } : {}),
       } as EventDraft);
     } else if (subtype === "task_progress") {
       out.push({
@@ -826,6 +849,7 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
         },
       } as EventDraft);
     } else {
+      const summary = typeof ev.summary === "string" ? ev.summary : null;
       out.push({
         ...base({ agent_instance_id: agentInstance(ev, "task") }),
         type: "subagent.finished", source_key: sourceKey,
@@ -836,6 +860,7 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
           ...(typeof ev.duration_ms === "number" ? { duration_ms: ev.duration_ms } : {}),
           ...(usageObj ? { usage: usageObj } : {}),
         },
+        ...(summary ? { content: ctx.putContent(sourceKey, 0, "task_summary", summary) } : {}),
       } as EventDraft);
     }
     return out;

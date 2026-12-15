@@ -26,16 +26,15 @@ export type CorpusCase = {
 
 export type Manifest = { cases: CorpusCase[] };
 
+/** Der offensichtlich synthetische Platzhalter der Korpus-Geheimnisfälle. */
+const CORPUS_SECRET = "EXAMPLE-NOT-A-SECRET";
+
 export function corpusRoot(root = join(process.cwd(), "docs", "contracts", "live-events", "v1")) {
   return join(root, "corpus");
 }
 
 export function loadManifest(corpusDir = corpusRoot()): Manifest {
   return JSON.parse(readFileSync(join(corpusDir, "manifest.json"), "utf8")) as Manifest;
-}
-
-export function readJsonl(path: string): unknown[] {
-  return readFileSync(path, "utf8").split("\n").filter((l) => l.length > 0).map((l) => JSON.parse(l));
 }
 
 export function readJsonlRaw(path: string): string[] {
@@ -82,11 +81,12 @@ export function runPair(corpusDir: string, c: CorpusCase, opts: PairOptions = {}
   });
   const contentFiles = new Map<string, string>();
   let stored = budget.storedBytes;
+  const knownSecrets = opts.knownSecrets ?? [CORPUS_SECRET];
   const putContent = (sourceKey: string, index: number, kind: ContentKind, text: string): ContentObject => {
     const d = decideContent({
       sourceKey, index, kind, text,
       budget: { ...budget, storedBytes: stored },
-      knownSecrets: opts.knownSecrets ?? ["EXAMPLE-NOT-A-SECRET"],
+      knownSecrets,
       stage1Enabled: opts.stage1Enabled,
     });
     if (d.store !== null) { contentFiles.set(d.content.content_id, d.store); stored += d.content.bytes_stored; }
@@ -97,7 +97,7 @@ export function runPair(corpusDir: string, c: CorpusCase, opts: PairOptions = {}
     .find((o) => o && o.type === "system" && o.subtype === "init" && typeof o.model === "string")?.model;
   const ctx: MapContext = {
     run_id: runId, phase: "build", mode: "new", model_configured: opts.modelConfigured ?? initModel ?? "example-model-1",
-    workflow: "pocock", budget, knownSecrets: opts.knownSecrets ?? ["EXAMPLE-NOT-A-SECRET"], putContent,
+    workflow: "pocock", budget, knownSecrets, putContent,
   };
   const mapper: MapperState = freshMapper();
   const lines: { line: number; obj: unknown }[] = [];

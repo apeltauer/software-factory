@@ -6,11 +6,11 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import {
-  ContentStore, DEFAULT_DRAIN_MS, DEFAULT_TICK_MS, EventWriter, SOURCE_ALIVE_MS,
+  ContentStore, DEFAULT_DRAIN_MS, DEFAULT_TICK_MS, SOURCE_ALIVE_MS,
   type Clock, type ContentBudget, type ContentKind, type ContentObject, type EventDraft, type IdGen, type MapContext,
   type MapperState, type ReadResult, type RunHeader, type RunState,
   defaultBudget, decideContent, freshMapper, freshState, loadState, mapBatch, parseSourceLine,
-  readSource, rejectedDraft, saveState, sourceTime, ulid,
+  readSource, rejectedDraft, saveState, sharedEventWriter, sourceTime, ulid,
 } from "./live-events.ts";
 
 export type LiveRunOptions = {
@@ -73,7 +73,7 @@ export class LiveRun {
       storedBytes: opts.initialStoredBytes ?? 0,
     });
     this.contentStore = new ContentStore(opts.liveDir);
-    this.writer = new EventWriter({
+    this.writer = sharedEventWriter({
       liveDir: opts.liveDir, header: this.header, clock: this.clock,
       eventId: opts.eventId ?? (() => ulid()),
     });
@@ -110,7 +110,11 @@ export class LiveRun {
 
   private emit(drafts: EventDraft[], observedAt: Date) {
     for (const draft of drafts) {
-      this.writer.write(draft, observedAt);
+      // Run-Kontext je Ereignis, damit mehrere Läufe denselben Stream teilen können.
+      this.writer.write({
+        repo: this.header.repo, issue: this.header.issue, phase: this.header.phase,
+        mode: this.header.mode, run_id: this.header.run_id, ...draft,
+      }, observedAt);
       this.state.seq = this.writer.seqNo;
     }
   }
@@ -244,8 +248,13 @@ export class LiveRun {
         processed += 1;
         continue;
       }
-      const draft = mapFactoryEvent(parsed.obj as Record<string, unknown>, key, this.mapper.invocation_no || 1, this.header.run_id);
-      if (draft) this.emit([{ ...draft, ...(late ? { late } : {}) }], now);
+      const mapped = mapFactoryEvent(parsed.obj as Record<string, unknown>, key, this.mapper.invocation_no || 1);
+      if ("reject" in mapped) {
+        // Falsches Schema wird gezählt, ohne Originalinhalt; die Engine setzt nur ihre drei Codes.
+        this.emit([rejectedDraft(key, mapped.reject, late)], now);
+      } else if (mapped.draft) {
+        this.emit([{ ...mapped.draft, ...(late ? { late } : {}) }], now);
+      }
       processed += 1;
     }
     for (const rej of res.rejections) {
@@ -275,7 +284,7 @@ export class LiveRun {
    * Drain: liest ab dem gespeicherten Offset bis zum Dateiende. Bei Zeitüberschreitung
    * entsteht `source.gap(drain_timeout)`; der Aufruf blockiert nie über das Limit hinaus.
    */
-  drain(timeoutMs: number = this.opts.drainMs ?? DEFAULT_DRAIN_MS, now: Date = this.clock()): void {
+  drain(timeoutMs: number = this.opts.drainMs ?? DEFAULT_DRAIN_MS, now: Date = this.clock(), late = false): void {
     const deadline = now.getTime() + Math.max(0, timeoutMs);
     for (let i = 0; i < 10_000; i++) {
       if (this.clock().getTime() > deadline) {
@@ -284,7 +293,8 @@ export class LiveRun {
       }
       const before = this.state.offset;
       const beforeFactory = this.state.factory_offset;
-      this.pump(now, true);
+      // `late` gilt nur für Nachholen nach einem Runner-Ausfall, nicht für den normalen Abschluss.
+      this.pump(now, late);
       const exhausted = this.state.offset === before && this.state.factory_offset === beforeFactory;
       if (exhausted) return;
     }
@@ -380,27 +390,29 @@ function readSmallFile(path: string, maxBytes: number): string | null {
   } finally { closeSync(fd); }
 }
 
-function mapFactoryEvent(ev: Record<string, unknown>, key: string, invocationNo: number, runId: string): EventDraft | null {
+function mapFactoryEvent(ev: Record<string, unknown>, key: string, invocationNo: number): { draft: EventDraft | null } | { reject: string } {
   const base = {
     provenance: "agent_stream" as const, invocation_no: invocationNo,
     agent_instance_id: "unattributed", occurred_at: sourceTime(ev.written_at),
   };
-  if (ev.kind === "tickets_created" && Array.isArray(ev.tickets)) {
+  if (ev.kind === "tickets_created") {
+    if (!Array.isArray(ev.tickets)) return { reject: "invalid_json" };
     const tickets = ev.tickets
       .filter((t) => t && typeof t === "object")
       .slice(0, 100)
-      .map((t) => ({ number: (t as { number?: unknown }).number, title: String((t as { title?: unknown }).title ?? "") }))
+      .map((t) => ({ number: (t as { number?: unknown }).number, title: String((t as { title?: unknown }).title ?? "").slice(0, 120) }))
       .filter((t) => typeof t.number === "number" && t.number >= 1);
-    return {
-      ...base, type: "workflow.tickets_created", source_key: key, payload: { tickets },
-    } as EventDraft;
+    return { draft: { ...base, type: "workflow.tickets_created", source_key: key, payload: { tickets } } as EventDraft };
   }
-  if ((ev.kind === "ticket_started" || ev.kind === "ticket_finished") && typeof ev.ticket_number === "number") {
+  if (ev.kind === "ticket_started" || ev.kind === "ticket_finished") {
+    if (typeof ev.ticket_number !== "number") return { reject: "invalid_json" };
     return {
-      ...base, type: ev.kind === "ticket_started" ? "ticket.started" : "ticket.finished",
-      source_key: key, payload: { ticket_number: ev.ticket_number },
-    } as EventDraft;
+      draft: {
+        ...base, type: ev.kind === "ticket_started" ? "ticket.started" : "ticket.finished",
+        source_key: key, payload: { ticket_number: ev.ticket_number },
+      } as EventDraft,
+    };
   }
-  void runId;
-  return null;
+  // Unbekannte Art: als ungültige Zeile zählen, nicht stillschweigend verwerfen.
+  return { reject: "invalid_json" };
 }
