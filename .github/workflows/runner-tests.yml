@@ -28,11 +28,11 @@ jobs:
           bash --version | head -1
           git --version
 
-      # Enthält die Runner-Tests und die Shell-Tests (factory-verify, factory-ticket, factory-report).
+      # Alle Tests unter runner/ (Runner, CI-Selbstkorrektur, Entrypoint, factory-verify, factory-ticket, factory-report). Dieselbe Pflichtprüfung wie .factory/setup.json.
       # Kein GitHub, kein Docker, keine Secrets: GitHub-Aufrufe sind simuliert.
       - name: Runner- und Shell-Tests
         shell: bash
-        run: node --test --test-reporter=spec runner/main.test.ts 2>&1 | tee test.log
+        run: node --test --test-reporter=spec runner/*.test.ts 2>&1 | tee test.log
 
       - name: Keine Fehler, keine übersprungenen Tests
         shell: bash
