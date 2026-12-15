@@ -970,7 +970,7 @@ function tgtStepText(env: Record<string, string>, step: string) {
 const TGT_STEP = "Branch factory/$ISSUE. PR-Text: `Closes #$ISSUE` und `Refs $ISSUE_REPO_PREFIX#<ticket>`. Basis $FACTORY_DEFAULT_BRANCH.";
 
 test("Entrypoint: im eigenen Repository bleibt der PR-Text wie bisher", () => {
-  const r = tgtStepText({ REPO: TGT_ISSUE_REPO, ISSUE: "57", BRANCH: "factory/57" }, TGT_STEP);
+  const r = tgtStepText({ REPO: TGT_ISSUE_REPO, ISSUE_REPO: "", ISSUE: "57", BRANCH: "factory/57" }, TGT_STEP);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), "Branch factory/57. PR-Text: `Closes #57` und `Refs #<ticket>`. Basis main.");
 });
@@ -1008,7 +1008,7 @@ test("factory-report ohne ISSUE_REPO verhält sich wie bisher (alles im selben R
   const { dir, bin } = scriptDir();
   const calls = join(dir, "gh.log");
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\necho "$*" >> "${calls.replace(/\\/g, "/")}"\nexit 0\n`, { mode: 0o755 });
-  sh(bin, dir, [join(bin, "factory-report"), "accepted", "ok", "--pr", "https://x/pull/9"], { REPO: TGT_ISSUE_REPO, ISSUE: "57", PHASE: "accept", WORKFLOW: "starter-kit" });
+  sh(bin, dir, [join(bin, "factory-report"), "accepted", "ok", "--pr", "https://x/pull/9"], { REPO: TGT_ISSUE_REPO, ISSUE_REPO: "", ISSUE: "57", PHASE: "accept", WORKFLOW: "starter-kit" });
   const log = readFileSync(calls, "utf8");
   assert.match(log, new RegExp(`issue edit 57 -R ${TGT_ISSUE_REPO}`));
   assert.doesNotMatch(log, /-R apeltauer\/software-factory\b(?!-)/);

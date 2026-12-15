@@ -11,6 +11,9 @@ import { deriveCiMarkerState, formatCiMarker, parseCiMarkers, type CiComment, ty
 import { createRerunRuntime } from "./ci-rerun.ts";
 import { ciReviewStep, createCiRuntime, type CiLive, type CiReviewDeps } from "./ci-review.ts";
 
+/** Pfad des `gh api`-Aufrufs: erstes Argument nach `api` ohne führenden Bindestrich (Flags wie --allow-escape-sequences stehen davor). */
+const apiPath = (a: readonly string[]): string => a.slice(1).find((x) => !x.startsWith("-")) ?? "";
+
 const REPO = "a/b";
 const N = 5;
 const H1 = "1".repeat(40);
@@ -335,10 +338,10 @@ function reviewDeps(w: W, liveApi?: CiLive): CiReviewDeps {
     roles, now: () => T0 + 3600_000, log: base.log, redact: (t) => t, knownSecrets: () => [], postComment: base.postComment,
     gh: async (args) => {
       const [a, b] = args;
-      if (a === "api" && /\/check-runs\?/.test(args[1])) return JSON.stringify(w.checkRuns);
-      if (a === "api" && /\/actions\/runs\/\d+\/jobs\?/.test(args[1])) return JSON.stringify(w.jobs);
-      if (a === "api" && /\/actions\/jobs\/\d+\/logs$/.test(args[1])) return "x\n##[error] Test fehlgeschlagen\ny";
-      if (a === "api" && /\/actions\/runs\/\d+$/.test(args[1])) return JSON.stringify({ run_attempt: 3 });
+      if (a === "api" && /\/check-runs\?/.test(apiPath(args))) return JSON.stringify(w.checkRuns);
+      if (a === "api" && /\/actions\/runs\/\d+\/jobs\?/.test(apiPath(args))) return JSON.stringify(w.jobs);
+      if (a === "api" && /\/actions\/jobs\/\d+\/logs$/.test(apiPath(args))) return "x\n##[error] Test fehlgeschlagen\ny";
+      if (a === "api" && /\/actions\/runs\/\d+$/.test(apiPath(args))) return JSON.stringify({ run_attempt: 3 });
       return base.gh(args);
     },
     ...(liveApi ? { live: liveApi } : {}),
