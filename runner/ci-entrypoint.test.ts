@@ -55,7 +55,13 @@ case "\${FAKE_ACTION:-none}" in
 esac
 echo '{"type":"result","subtype":"success","total_cost_usd":0.5,"is_error":false}'
 exit \${FAKE_EXIT:-0}`);
-  script("gh", `echo "$@" >> "$FAKE_LOG/gh-calls"; exit 1`);
+  script("gh", `echo "$@" >> "$FAKE_LOG/gh-calls"
+if [ "$1" = "issue" ] && [ "$2" = "view" ] && [ -n "\${FAKE_GH_SUBISSUES:-}" ]; then
+  [ "\${FAKE_GH_EMPTY:-}" = "1" ] && exit 0
+  for a in "$@"; do last="$a"; done
+  exec jq "$last" "$FAKE_GH_SUBISSUES"
+fi
+exit "\${FAKE_GH_EXIT:-1}"`);
   script("git", `echo "$1" >> "$FAKE_LOG/git-calls"; exec ${REAL_GIT} "$@"`);
   script("factory-report", `exec bash ${REPORT} "$@"`);
   const head = git(repo, "rev-parse", "HEAD"), tree = git(repo, "rev-parse", "HEAD^{tree}");
@@ -342,14 +348,174 @@ test("factory-report Dateimodus: unbekannte Felder oder Zusatzoptionen schleusen
   assert.deepEqual(Object.keys(result(w)).sort(), ["findings", "phase", "state", "summary", "version"]);
 }));
 
+// ---------- #175: Ticketliste nach /to-tickets (factory-events.jsonl) ----------
+
+/**
+ * Funktion `name() { … }` des Entrypoints, von der Kopfzeile bis zur ersten Zeile, die nur `}` enthält.
+ * So lässt sich die Hilfsfunktion aus dem echten Skript heraus testen, ohne den normalen Pfad
+ * (der fest nach /work wechselt) zu starten.
+ */
+const ENTRY_SRC = readFileSync(ENTRYPOINT, "utf8");
+function entryFunction(name: string): string {
+  const src = ENTRY_SRC.split("\n");
+  const start = src.findIndex((l) => l.startsWith(`${name}() {`));
+  assert.ok(start >= 0, `${name} nicht gefunden`);
+  const end = src.findIndex((l, i) => i > start && l === "}");
+  assert.ok(end > start, `${name} nicht abgeschlossen`);
+  return src.slice(start, end + 1).join("\n");
+}
+
+/** Führt extrahierte Entrypoint-Funktionen mit gh-/jq-Shims aus; `call` ist die aufzurufende Zeile. */
+function runShell(w: World, fns: string[], call: string, env: Record<string, string> = {}) {
+  return spawnSync("bash", ["-c", `set -euo pipefail\nlog() { echo "[factory] $*" >&2; }\n${fns.join("\n")}\n${call}\n`], {
+    cwd: w.dir, encoding: "utf8",
+    env: { PATH: `${w.fake}:${process.env.PATH ?? ""}`, HOME: w.home, ...SH_ENV, FAKE_LOG: w.log, ...env },
+  });
+}
+
+/** Ruft `write_tickets_created` isoliert auf; `subIssues` wird vom gh-Shim wie `--json subIssues` geliefert. */
+function runTickets(w: World, o: { subIssues?: unknown; ghExit?: number; empty?: boolean } = {}) {
+  const raw = join(w.dir, "subissues.json");
+  if (o.subIssues !== undefined) writeFileSync(raw, JSON.stringify(o.subIssues));
+  return runShell(w, [entryFunction("write_tickets_created")], `write_tickets_created 7 a/b ${w.dir}`, {
+    FAKE_GH_SUBISSUES: o.subIssues !== undefined ? raw : "",
+    FAKE_GH_EXIT: String(o.ghExit ?? 1),
+    FAKE_GH_EMPTY: o.empty ? "1" : "",
+  });
+}
+
+const eventLines = (w: World) => lines(join(w.dir, "factory-events.jsonl"));
+function firstEvent(w: World): Record<string, unknown> {
+  const l = eventLines(w);
+  assert.equal(l.length, 1, "genau eine Zeile");
+  return JSON.parse(l[0]) as Record<string, unknown>;
+}
+
+// Schema aus E-1: die Prüfung liest die Grenzen aus der Vertragsdatei, keine neue Dependency.
+const FACTORY_EVENTS_SCHEMA = JSON.parse(readFileSync(join(ROOT, "docs/contracts/live-events/v1/factory-events.schema.json"), "utf8"));
+function assertFactoryEvent(line: string): { kind: string; written_at: string; tickets: { number: number; title: string }[] } {
+  const schema = FACTORY_EVENTS_SCHEMA;
+  const ev = JSON.parse(line) as Record<string, unknown>;
+  for (const k of Object.keys(ev)) assert.ok(Object.keys(schema.properties).includes(k), `unbekanntes Feld ${k}`);
+  const ticketsRule = schema.allOf.find((r: { if?: { properties?: { kind?: { const?: string } } } }) => r.if?.properties?.kind?.const === "tickets_created");
+  assert.ok(ticketsRule, "tickets_created-Regel fehlt");
+  for (const req of ticketsRule.then.required) assert.ok(req in ev, `${req} fehlt`);
+  assert.ok(schema.properties.kind.enum.includes(ev.kind), "kind erlaubt");
+  assert.ok(!("ticket_number" in ev), "ticket_number bei tickets_created verboten");
+  assert.ok(typeof ev.written_at === "string" && new RegExp(schema.properties.written_at.pattern).test(ev.written_at), "written_at-Muster");
+  assert.ok(Array.isArray(ev.tickets), "tickets ist eine Liste");
+  const list = ev.tickets as Record<string, unknown>[];
+  assert.ok(list.length <= schema.$defs.tickets.maxItems, `höchstens ${schema.$defs.tickets.maxItems} Tickets`);
+  const item = schema.$defs.ticket_item;
+  for (const t of list) {
+    assert.deepEqual(Object.keys(t).sort(), [...item.required].sort(), "Ticket nur number/title");
+    assert.ok(Number.isInteger(t.number) && (t.number as number) >= item.properties.number.minimum, `number ≥ ${item.properties.number.minimum}`);
+    assert.ok(typeof t.title === "string" && t.title.length >= item.properties.title.minLength && t.title.length <= item.properties.title.maxLength, "title-Länge");
+  }
+  return ev as { kind: string; written_at: string; tickets: { number: number; title: string }[] };
+}
+
+test("#175 Abfragefelder: gh wird strukturiert zu issue view … --json subIssues aufgerufen; Reihenfolge, number/title, ungültige Knoten verworfen", () => withWorld({}, (w) => {
+  const r = runTickets(w, { subIssues: { subIssues: { totalCount: 8, nodes: [
+    { number: 0, title: "null" },
+    { number: "5", title: "string" },
+    { number: 2.5, title: "float" },
+    { number: 3, title: "" },
+    { number: 4 },
+    { number: 7, title: "Sieben" },
+    { number: 6, title: "Sechs" },
+    { number: 8, title: "x".repeat(130) },
+  ] } } });
+  assert.equal(r.status, 0, r.stderr);
+  const call = lines(join(w.log, "gh-calls"))[0];
+  assert.ok(call.startsWith("issue view 7 -R a/b --json subIssues --jq "), call);
+  const ev = firstEvent(w);
+  assert.deepEqual(ev.tickets, [
+    { number: 7, title: "Sieben" },
+    { number: 6, title: "Sechs" },
+    { number: 8, title: "x".repeat(120) },
+  ]);
+}));
+
+test("#175 Abfragefelder: mehr als 100 Knoten werden auf 100 gekürzt", () => withWorld({}, (w) => {
+  const nodes = Array.from({ length: 105 }, (_, i) => ({ number: i + 1, title: `t${i + 1}` }));
+  const r = runTickets(w, { subIssues: { subIssues: { totalCount: 105, nodes } } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(firstEvent(w).tickets.map((t: { number: number }) => t.number), Array.from({ length: 100 }, (_, i) => i + 1));
+}));
+
+test("#175 Dateiinhalt: genau eine Zeile, nur kind/written_at/tickets, gültiges JSON und written_at-Muster", () => withWorld({}, (w) => {
+  const r = runTickets(w, { subIssues: { subIssues: { totalCount: 2, nodes: [{ number: 1, title: "Eins" }, { number: 2, title: "Zwei" }] } } });
+  assert.equal(r.status, 0, r.stderr);
+  const raw = eventLines(w);
+  assert.equal(raw.length, 1);
+  assert.doesNotThrow(() => JSON.parse(raw[0]));
+  const ev = firstEvent(w);
+  assert.deepEqual(Object.keys(ev).sort(), ["kind", "tickets", "written_at"]);
+  assert.equal(ev.kind, "tickets_created");
+  assert.ok(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/.test(ev.written_at as string), String(ev.written_at));
+}));
+
+test("#175 Schema: die Zeile erfüllt die Regeln aus factory-events.schema.json (Felder, Grenzen)", () => withWorld({}, (w) => {
+  const r = runTickets(w, { subIssues: { subIssues: { totalCount: 2, nodes: [{ number: 1, title: "Eins" }, { number: 2, title: "Zwei" }] } } });
+  assert.equal(r.status, 0, r.stderr);
+  assertFactoryEvent(eventLines(w)[0]);
+}));
+
+test("#175 4096 Bytes: 100 Tickets mit 120-Zeichen-Titeln werden von hinten gekürzt, die Zeile bleibt schema-gültig", () => withWorld({}, (w) => {
+  const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, title: `${i + 1}`.padStart(3, "0") + "x".repeat(117) }));
+  const r = runTickets(w, { subIssues: { subIssues: { totalCount: 100, nodes } } });
+  assert.equal(r.status, 0, r.stderr);
+  const raw = eventLines(w);
+  assert.equal(raw.length, 1);
+  assert.ok(Buffer.byteLength(raw[0], "utf8") <= 4096, `${Buffer.byteLength(raw[0], "utf8")} Bytes`);
+  const ev = assertFactoryEvent(raw[0]);
+  assert.ok(ev.tickets.length > 0 && ev.tickets.length < 100, `gekürzt: ${ev.tickets.length}`);
+  assert.deepEqual(ev.tickets.map((t) => t.number), Array.from({ length: ev.tickets.length }, (_, i) => i + 1), "von hinten gekürzt");
+}));
+
+test("#175 Abfragefehler (Exit ≠ 0 oder leere Ausgabe): keine Zeile, der Lauf geht weiter", () => {
+  withWorld({}, (w) => {
+    const r = runTickets(w, { ghExit: 1 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(eventLines(w).length, 0);
+  });
+  withWorld({}, (w) => {
+    const r = runTickets(w, { subIssues: { subIssues: { totalCount: 0, nodes: [] } }, empty: true });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(eventLines(w).length, 0);
+  });
+});
+
+test("#175 geschützter Pfad: keine factory-events.jsonl im Job-Verzeichnis und kein gh-Aufruf; Code außerhalb des GUARDED-Blocks", () => withWorld({}, (w) => {
+  const r = runEntry(w, { FAKE_ACTION: "build" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!existsSync(join(w.repo, "factory-events.jsonl")), "keine Zeile im geschützten Pfad");
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0, "kein gh-Aufruf");
+  const end = ENTRY_SRC.indexOf("# --- GUARDED END ---");
+  for (const marker of ["write_tickets_created() {", "maybe_write_tickets_created() {", 'maybe_write_tickets_created "$CODE"']) {
+    assert.ok(ENTRY_SRC.indexOf(marker) > end, `${marker} liegt außerhalb des geschützten Blocks`);
+  }
+}));
+
+test("#175 /to-tickets scheitert (CODE ≠ 0): keine Ticketabfrage, keine Zeile", () => withWorld({}, (w) => {
+  const r = runShell(w, [entryFunction("write_tickets_created"), entryFunction("maybe_write_tickets_created")], `maybe_write_tickets_created 1 7 a/b ${w.dir}`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0, "keine Abfrage bei Fehler");
+  assert.equal(eventLines(w).length, 0);
+}));
+
 // ---------- U-01: der alte Pfad ist unverändert ----------
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const stripGuarded = (s: string) => s.replace(/^# --- GUARDED BEGIN ---\n[\s\S]*?^# --- GUARDED END ---\n/gm, "");
 
-test("U-01 ohne die markierten Blöcke sind entrypoint.sh und factory-report Byte für Byte der Stand von origin/main (48e52dc) plus ISSUE_REPO (Ziel-Repository)", () => {
-  assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "77475b8772bf60aa0036e31d982b6be7d5e443e74a0dc32f204c363e1724f6e5");
-  // E-3.1/#174: zwei lokale Befehle (ticket-start/ticket-done) sind additiv vor dem geschützten Block ergänzt.
+// E-3.1/#174: zwei lokale Befehle (ticket-start/ticket-done) sind additiv vor dem geschützten Block ergänzt.
+// E-3.2/#175: Nach erfolgreichem /to-tickets wird die strukturierte Ticketliste als Zeile
+// `factory-events.jsonl` ergänzt (`write_tickets_created`/`maybe_write_tickets_created` und der Aufruf).
+// Der Code liegt hinter dem geschützten Block, deshalb ändert sich nur die Prüfsumme des freien Teils.
+test("U-01 ohne die markierten Blöcke sind entrypoint.sh und factory-report Byte für Byte der Stand von origin/main (48e52dc) plus ISSUE_REPO (Ziel-Repository) und die Ticketliste (#174/#175)", () => {
+  assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "38580f79d44a615566d83c611a8c05157511375843dc6439e6206214d177e1fb");
   assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "b58f6547ec6ecf5e541735b65ce4dd3bb0048794c9e1ab452f5fe2508adb52b8");
   for (const f of [ENTRYPOINT, REPORT]) assert.equal((readFileSync(f, "utf8").match(/# --- GUARDED BEGIN ---/g) ?? []).length, 1, "genau ein Block je Datei");
 });
