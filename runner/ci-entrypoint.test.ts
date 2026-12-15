@@ -11,6 +11,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateReport } from "./ci-report.ts";
+import { LiveRun } from "./live-run.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const ENTRYPOINT = join(ROOT, "image/entrypoint.sh");
@@ -167,6 +168,117 @@ function report(w: World, args: string[], env: Record<string, string> = {}) {
 }
 const result = (w: World) => JSON.parse(readFileSync(join(w.dir, "result.json"), "utf8"));
 
+// ---------- factory-report ticket-start/ticket-done (E-3.1/#174): nur lokal ----------
+
+const EVENTS_FILE = "factory-events.jsonl";
+const events = (w: World) => join(w.dir, EVENTS_FILE);
+const SCHEMA = JSON.parse(readFileSync(join(ROOT, "docs/contracts/live-events/v1/factory-events.schema.json"), "utf8"));
+const WRITTEN_AT = new RegExp(SCHEMA.properties.written_at.pattern);
+const schemaViolations = (raw: string, line: Record<string, unknown>): string[] => {
+  const bad: string[] = [];
+  const properties = SCHEMA.properties as Record<string, unknown>;
+  for (const k of Object.keys(line)) if (!(k in properties)) bad.push(`Feld nicht erlaubt: ${k}`);
+  for (const req of SCHEMA.required as string[]) if (!(req in line)) bad.push(`Pflichtfeld fehlt: ${req}`);
+  if (!(SCHEMA.properties.kind.enum as string[]).includes(line.kind as string)) bad.push(`kind ungültig: ${String(line.kind)}`);
+  if (typeof line.written_at !== "string" || !WRITTEN_AT.test(line.written_at as string)) bad.push(`written_at ungültig: ${String(line.written_at)}`);
+  if (line.kind === "tickets_created") {
+    if (!("tickets" in line)) bad.push("tickets fehlt bei tickets_created");
+    if ("ticket_number" in line) bad.push("ticket_number verboten bei tickets_created");
+  } else if (line.kind === "ticket_started" || line.kind === "ticket_finished") {
+    if (!("ticket_number" in line)) bad.push("ticket_number fehlt");
+    if ("tickets" in line) bad.push("tickets verboten bei ticket_*");
+    const min = SCHEMA.properties.ticket_number.minimum as number;
+    if (!Number.isInteger(line.ticket_number) || (line.ticket_number as number) < min) bad.push(`ticket_number ungültig: ${String(line.ticket_number)}`);
+  }
+  if (Buffer.byteLength(raw, "utf8") > 4096) bad.push("Zeile länger als 4096 Bytes");
+  return bad;
+};
+
+test("factory-report ticket-start (normaler Weg, ohne REPO/ISSUE): genau eine gültige Zeile, kein gh, kein status.json/result.json", () => withWorld({}, (w) => {
+  const r = report(w, ["ticket-start", "61"], { FACTORY_REPORT_MODE: "", FACTORY_WORK: w.dir });
+  assert.equal(r.status, 0, r.stderr);
+  const l = lines(events(w));
+  assert.equal(l.length, 1);
+  const ev = JSON.parse(l[0]);
+  assert.deepEqual(Object.keys(ev).sort(), ["kind", "ticket_number", "written_at"]);
+  assert.equal(ev.kind, "ticket_started");
+  assert.equal(ev.ticket_number, 61);
+  assert.match(ev.written_at, WRITTEN_AT);
+  assert.deepEqual(schemaViolations(l[0], ev), []);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0, "kein gh-Aufruf");
+  assert.ok(!existsSync(join(w.dir, "result.json")), "kein result.json");
+  assert.ok(!existsSync(join(w.dir, "status.json")), "kein status.json");
+}));
+
+test("factory-report ticket-start (Dateimodus): gleiche Zeile, kein result.json", () => withWorld({}, (w) => {
+  // report() setzt FACTORY_REPORT_MODE=file; der Befehl verhält sich identisch.
+  const r = report(w, ["ticket-start", "61"], { FACTORY_WORK: w.dir });
+  assert.equal(r.status, 0, r.stderr);
+  const l = lines(events(w));
+  assert.equal(l.length, 1);
+  const ev = JSON.parse(l[0]);
+  assert.deepEqual(Object.keys(ev).sort(), ["kind", "ticket_number", "written_at"]);
+  assert.equal(ev.kind, "ticket_started");
+  assert.equal(ev.ticket_number, 61);
+  assert.deepEqual(schemaViolations(l[0], ev), []);
+  assert.ok(!existsSync(join(w.dir, "result.json")), "kein result.json");
+}));
+
+test("factory-report ticket-done meldet ticket_finished", () => withWorld({}, (w) => {
+  const r = report(w, ["ticket-done", "62"], { FACTORY_REPORT_MODE: "", FACTORY_WORK: w.dir });
+  assert.equal(r.status, 0, r.stderr);
+  const ev = JSON.parse(lines(events(w))[0]);
+  assert.equal(ev.kind, "ticket_finished");
+  assert.equal(ev.ticket_number, 62);
+  assert.deepEqual(schemaViolations(lines(events(w))[0], ev), []);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0);
+}));
+
+test("factory-report ticket-*: fehlende, nicht-numerische oder < 1 Nummer enden mit Exit 2 ohne Zeile und ohne Datei", () => withWorld({}, (w) => {
+  const bad = [["ticket-start"], ["ticket-start", "abc"], ["ticket-start", "0"], ["ticket-start", "-1"], ["ticket-start", "1.5"], ["ticket-done", "0"]];
+  for (const mode of ["file", ""]) {
+    for (const args of bad) {
+      rmSync(events(w), { force: true });
+      const r = report(w, args, { FACTORY_REPORT_MODE: mode, FACTORY_WORK: w.dir });
+      assert.equal(r.status, 2, `${mode || "normal"} ${args.join(" ")}: ${r.stderr}`);
+      assert.ok(!existsSync(events(w)), `${mode || "normal"} ${args.join(" ")}: keine Datei`);
+      assert.ok(!existsSync(join(w.dir, "result.json")), `${mode || "normal"} ${args.join(" ")}: kein result.json`);
+    }
+  }
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0);
+}));
+
+test("factory-report ticket-*: mehrere Aufrufe hängen mehrere gültige Zeilen in Reihenfolge an", () => withWorld({}, (w) => {
+  for (const args of [["ticket-start", "61"], ["ticket-done", "61"], ["ticket-start", "62"]]) {
+    assert.equal(report(w, args, { FACTORY_REPORT_MODE: "", FACTORY_WORK: w.dir }).status, 0);
+  }
+  const l = lines(events(w));
+  assert.equal(l.length, 3);
+  assert.deepEqual(l.map((x) => { const e = JSON.parse(x); return [e.kind, e.ticket_number]; }),
+    [["ticket_started", 61], ["ticket_finished", 61], ["ticket_started", 62]]);
+  for (const raw of l) assert.deepEqual(schemaViolations(raw, JSON.parse(raw)), []);
+}));
+
+test("factory-report ticket-*: die geschriebene Datei ergibt ticket.started/ticket.finished im LiveRun", () => withWorld({}, (w) => {
+  const job = join(w.dir, "job");
+  mkdirSync(job);
+  assert.equal(report(w, ["ticket-start", "61"], { FACTORY_REPORT_MODE: "", FACTORY_WORK: job }).status, 0);
+  assert.equal(report(w, ["ticket-done", "61"], { FACTORY_REPORT_MODE: "", FACTORY_WORK: job }).status, 0);
+  const run = new LiveRun({
+    jobDir: job, liveDir: join(w.dir, "live"), stateDir: join(w.dir, "live-state"),
+    clock: () => new Date("2026-12-09T12:00:05.000Z"),
+    header: {
+      run_id: "01JXRN00000000000000000001", stream_id: "01JXST00000000000000000001",
+      repo: "a/b", issue: 7, phase: "build", mode: "new", workflow: "pocock", model_configured: "opus",
+    },
+  });
+  run.start();
+  run.pump();
+  const evs = run.readEvents();
+  assert.deepEqual(evs.filter((e) => e.type === "ticket.started").map((e) => e.payload), [{ ticket_number: 61 }]);
+  assert.deepEqual(evs.filter((e) => e.type === "ticket.finished").map((e) => e.payload), [{ ticket_number: 61 }]);
+}));
+
 test("factory-report Dateimodus: gültige Zustände je Phase, keine gh-Aufrufe, --pr nicht nötig, Schema des Hosts erfüllt", () => withWorld({}, (w) => {
   writeFileSync(join(w.dir, "befunde.md"), "Befund 1\n\nBefund 2\n");
   const cases: [string, string[], string, string][] = [
@@ -237,7 +349,8 @@ const stripGuarded = (s: string) => s.replace(/^# --- GUARDED BEGIN ---\n[\s\S]*
 
 test("U-01 ohne die markierten Blöcke sind entrypoint.sh und factory-report Byte für Byte der Stand von origin/main (48e52dc) plus ISSUE_REPO (Ziel-Repository)", () => {
   assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "77475b8772bf60aa0036e31d982b6be7d5e443e74a0dc32f204c363e1724f6e5");
-  assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "1e4d3f346d9c746675abe339f05bade0e9433e964b249ac4aa9d94a4f72fcc4d");
+  // E-3.1/#174: zwei lokale Befehle (ticket-start/ticket-done) sind additiv vor dem geschützten Block ergänzt.
+  assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "b58f6547ec6ecf5e541735b65ce4dd3bb0048794c9e1ab452f5fe2508adb52b8");
   for (const f of [ENTRYPOINT, REPORT]) assert.equal((readFileSync(f, "utf8").match(/# --- GUARDED BEGIN ---/g) ?? []).length, 1, "genau ein Block je Datei");
 });
 
