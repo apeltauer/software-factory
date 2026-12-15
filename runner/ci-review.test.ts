@@ -10,6 +10,9 @@ import { resolveCiFixConfig } from "./ci-fix.ts";
 import { deriveCiMarkerState, formatCiMarker, standardMarkerOf, type CiComment } from "./ci-markers.ts";
 import { CI_APIWARN_AFTER_TICKS, ciReviewStep, createCiRuntime, type CiReviewDeps, type CiRuntime } from "./ci-review.ts";
 
+/** Pfad des `gh api`-Aufrufs: erstes Argument nach `api` ohne führenden Bindestrich (Flags wie --allow-escape-sequences stehen davor). */
+const apiPath = (a: readonly string[]): string => a.slice(1).find((x) => !x.startsWith("-")) ?? "";
+
 const REPO = "a/b";
 const N = 5;
 const H1 = "1".repeat(40);
@@ -93,7 +96,7 @@ function deps(w: World): CiReviewDeps {
       }
       if (a === "issue" && b === "view") return JSON.stringify({ labels: w.labels.map((name) => ({ name })), comments: [...w.comments, ...w.lateComments] });
       if (a === "api") {
-        const path = args[1];
+        const path = apiPath(args);
         if (args.includes("-X") || args.includes("--method") || args.includes("-f") || args.includes("--input")) throw new Error("schreibender API-Aufruf im Test nicht erlaubt");
         if (path === "rate_limit") return String(pick(w.reset)) + "\n";
         if (/\/check-runs\?/.test(path)) return JSON.stringify(pick(w.checkRuns));
@@ -207,9 +210,9 @@ test("dry-run nach durchgeführtem Rerun: dry:start-ci-fix, Logs werden geholt (
   assert.equal(w.posts.length, 1);
   assert.ok(w.posts[0].text.startsWith(`<!-- software-factory-ci:dry:start-ci-fix:${H1} -->`));
   assert.ok(w.posts[0].text.includes("Versuch 1/2 im Zyklus, 1/6 im Task"));
-  const logCalls = w.calls.filter((c) => c[0] === "api" && /\/logs$/.test(c[1]));
+  const logCalls = w.calls.filter((c) => c[0] === "api" && /\/logs$/.test(apiPath(c)));
   assert.equal(logCalls.length, 3);
-  assert.ok(!logCalls.some((c) => c[1].endsWith("/jobs/99/logs")));
+  assert.ok(!logCalls.some((c) => apiPath(c).endsWith("/jobs/99/logs")));
   assertReadOnly(w);
 });
 
@@ -231,7 +234,7 @@ test("dry-run ohne Pflichtparameter: dry:params-missing, einmalig, keine Log-Abf
   await step(w, rt, { settings: dryCfgNoParams });
   assert.equal(w.posts.length, 1);
   assert.ok(w.posts[0].text.startsWith(`<!-- software-factory-ci:dry:params-missing:${H1} -->`));
-  assert.ok(!w.calls.some((c) => /\/logs$|\/jobs\?/.test(c[1] ?? "")));
+  assert.ok(!w.calls.some((c) => /\/logs$|\/jobs\?/.test(apiPath(c))));
 });
 
 test("dry-run: Rerun läuft noch (Versuch im Marker = neuester Versuch) ⇒ warten, kein Hinweis, keine Logs", async () => {
@@ -240,7 +243,7 @@ test("dry-run: Rerun läuft noch (Versuch im Marker = neuester Versuch) ⇒ wart
   assert.equal(r.outcome, "decided");
   assert.equal((r as any).action.action, "wait");
   assert.equal(w.posts.length, 0);
-  assert.ok(!w.calls.some((c) => /\/logs$|\/jobs\?/.test(c[1] ?? "")));
+  assert.ok(!w.calls.some((c) => /\/logs$|\/jobs\?/.test(apiPath(c))));
 });
 
 test("dry-run: Hinweise der Stufe on (waiting, ready, exhausted) und apiwarn werden nie als Kommentar geschrieben", async () => {
@@ -273,7 +276,7 @@ test("grün, ignorierbar oder wartend: kein Hinweis, keine Log-Abfrage", async (
     const r = await step(w, createCiRuntime());
     assert.equal(r.outcome, "decided", name);
     assert.equal(w.posts.length, 0, name);
-    assert.ok(!w.calls.some((c) => /\/logs$|\/jobs\?/.test(c[1] ?? "")), name);
+    assert.ok(!w.calls.some((c) => /\/logs$|\/jobs\?/.test(apiPath(c))), name);
   }
 });
 
@@ -372,7 +375,7 @@ test("Detail-URL zeigt auf ein fremdes Repository oder fehlt ⇒ keine Log-Abfra
   for (const url of ["https://github.com/evil/repo/actions/runs/555/job/777", null, "https://example.com/x"]) {
     const w = world({ comments: [fc("review:accept -->\nok", 1), rerunNotice(H1, 1, 2)], checkRuns: { total_count: 1, check_runs: [cr("failure", { details_url: url })] } });
     assert.equal((await step(w, createCiRuntime())).outcome, "unknown", String(url));
-    assert.ok(!w.calls.some((c) => /\/jobs\?|\/logs$/.test(c[1] ?? "")), String(url));
+    assert.ok(!w.calls.some((c) => /\/jobs\?|\/logs$/.test(apiPath(c))), String(url));
   }
 });
 
