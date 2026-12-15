@@ -446,6 +446,24 @@ export function sharedEventWriter(opts: WriterOptions): EventWriter {
   return writer;
 }
 
+/**
+ * Herzschlag ohne Lauf: ein stream-weites `source.alive` in denselben Strom (gleiche `seq`) wie die Läufe.
+ * Ohne ihn meldet das Management im Leerlauf "Engine-Daten veraltet", weil `source.alive` sonst nur
+ * aus der Tail-Schleife eines laufenden Auftrags kommt (Spec 6.6: drei verpasste `source.alive`).
+ * Stream-weite Ereignisse tragen keine Run-Felder; der Kopf ist deshalb nur der Platzhalter für den Stream.
+ */
+export function writeIdleAlive(opts: { liveDir: string; streamId: string; clock?: Clock; eventId?: IdGen }, now?: Date): Event {
+  const clock = opts.clock ?? (() => new Date());
+  const writer = sharedEventWriter({
+    liveDir: opts.liveDir, clock, eventId: opts.eventId,
+    header: { run_id: "", stream_id: opts.streamId, repo: "", issue: 0, phase: "", mode: "", workflow: "", model_configured: "" },
+  });
+  return writer.write({
+    type: "source.alive", provenance: "runner", streamWide: true,
+    source_key: `${opts.streamId}:${writer.seqNo + 1}`, payload: {},
+  }, now ?? clock());
+}
+
 // ---------- Inhaltsdateien ----------
 
 /** Schreibt Inhaltsdateien vollständig (temporär + Rename + fsync) vor der Ereigniszeile. */

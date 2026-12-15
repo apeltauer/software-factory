@@ -8,9 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONTRACT_VERSION, EventWriter, MAX_SOURCE_LINE_BYTES, contentId, mapBatch, readSource, freshMapper, freshState,
-  saveState, loadState, ulid,
+  saveState, loadState, ulid, writeIdleAlive,
 } from "./live-events.ts";
 import { LiveRun, attachRunId } from "./live-run.ts";
+import { idleHeartbeat, type Config } from "./main.ts";
 import { corpusRoot, goldenRunId, loadManifest, readJsonlRaw } from "./live-corpus.ts";
 
 type Run = { dir: string; job: string; live: string; state: string; clock: { now: Date; tick: () => Date } };
@@ -598,4 +599,61 @@ test("ulid(): Zeit vorn (sortierbar), Zufall hinten, Randwerte der 80 Bits", () 
   const later = new Date(at.getTime() + 1000);
   assert.ok(ulid(at) < ulid(later), "spätere Zeit sortiert hinten");
   assert.equal(ulid(at, () => Buffer.alloc(10, 0xff)).slice(0, 10), ulid(at, () => Buffer.alloc(10, 0)).slice(0, 10), "gleiche Zeit, gleicher Präfix");
+});
+
+// ---------- Herzschlag im Leerlauf: stream-weites source.alive auch ohne laufenden Auftrag ----------
+
+test("writeIdleAlive: stream-weit ohne Run-Felder, teilt Strom und seq mit den Läufen", () => {
+  const r = setup();
+  const streamId = "01JXST00000000000000000001";
+  const first = writeIdleAlive({ liveDir: r.live, streamId, clock: r.clock.tick });
+  assert.equal(first.type, "source.alive");
+  assert.equal(first.provenance, "runner");
+  assert.equal(first.seq, 1);
+  for (const feld of ["run_id", "repo", "issue", "phase", "mode"]) assert.equal(feld in first, false, `kein ${feld} am stream-weiten Ereignis`);
+  assert.deepEqual(first.payload, {});
+  assert.equal(first.source_key, `${streamId}:1`);
+
+  // Ein Lauf im selben Strom bekommt die nächste seq und trägt seine eigenen Run-Felder (nicht die des Platzhalters).
+  const run = runFor(r);
+  run.start();
+  const started = run.readEvents().find((e) => e.type === "run.started")!;
+  assert.equal(started.seq, 2);
+  assert.equal(started.run_id, "01JXRN00000000000000000001");
+  assert.equal(started.repo, "example-org/example-repo");
+  assert.equal(started.issue, 1);
+
+  const again = writeIdleAlive({ liveDir: r.live, streamId, clock: r.clock.tick });
+  assert.equal(again.seq, 3);
+  assert.deepEqual(run.readEvents().map((e) => e.seq), [1, 2, 3], "seq lückenlos in Lesereihenfolge");
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("idleHeartbeat: nur mit live.enabled und ohne aktiven Lauf; ein Strom, lückenlose seq", () => {
+  const r = setup();
+  const an = { dataDir: r.dir, live: { enabled: true } } as unknown as Config;
+  const aus = { dataDir: r.dir, live: { enabled: false } } as unknown as Config;
+  const ohne = { dataDir: r.dir } as unknown as Config;
+
+  assert.equal(idleHeartbeat(aus, 0), false);
+  assert.equal(idleHeartbeat(ohne, 0), false);
+  assert.equal(existsSync(join(r.dir, "live")), false, "ausgeschaltet schreibt nichts");
+
+  assert.equal(idleHeartbeat(an, 1), false, "ein laufender Auftrag sendet sein eigenes source.alive");
+  assert.equal(existsSync(join(r.dir, "live")), false);
+
+  assert.equal(idleHeartbeat(an, 0, r.clock.now), true);
+  assert.equal(idleHeartbeat(an, 0, new Date(r.clock.now.getTime() + 60_000)), true);
+  const streams = readdirSync(join(r.dir, "live", "events"));
+  assert.equal(streams.length, 1, "genau ein Strom je Runner-Start");
+  assert.match(streams[0], /^[0-9A-HJKMNP-TV-Z]{26}$/, "stream_id ist eine gültige ULID");
+  const lines = readFileSync(join(r.dir, "live", "events", streams[0], "00000001.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((e) => [e.type, e.seq]), [["source.alive", 1], ["source.alive", 2]]);
+  assert.equal(lines[0].observed_at, "2026-12-09T12:00:00.000Z");
+  assert.equal(lines[1].observed_at, "2026-12-09T12:01:00.000Z");
+
+  // Ein Schreibfehler stört den Runner nie: das Ziel ist ein Dateipfad statt eines Verzeichnisses.
+  const kaputt = { dataDir: join(r.dir, "live", "events", streams[0], "00000001.jsonl"), live: { enabled: true } } as unknown as Config;
+  assert.equal(idleHeartbeat(kaputt, 0), false);
+  rmSync(r.dir, { recursive: true, force: true });
 });
