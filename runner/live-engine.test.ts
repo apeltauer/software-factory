@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONTRACT_VERSION, EventWriter, MAX_SOURCE_LINE_BYTES, contentId, mapBatch, readSource, freshMapper, freshState,
-  saveState, loadState,
+  saveState, loadState, ulid,
 } from "./live-events.ts";
 import { LiveRun, attachRunId } from "./live-run.ts";
 import { corpusRoot, goldenRunId, loadManifest, readJsonlRaw } from "./live-corpus.ts";
@@ -579,3 +579,23 @@ test("Mehrblock-Zeile: mehrere Textblöcke einer user-Zeile haben verschiedene s
   rmSync(r.dir, { recursive: true, force: true });
 });
 
+
+// ---------- ulid(): genau 26 Zeichen nach dem Vertrag (stream_id, run_id, event_id) ----------
+// Die Tests nutzten bisher fixedId() mit 26 Zeichen; die echte ulid() lieferte nur 20 und wurde vom Importer verworfen.
+
+const ULID_PATTERN = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+
+test("ulid(): 26 Zeichen im Crockford-Alphabet, so wie Vertrag und Importer es verlangen", () => {
+  for (let i = 0; i < 2000; i++) assert.match(ulid(), ULID_PATTERN);
+  assert.equal(new Set(Array.from({ length: 500 }, () => ulid())).size, 500, "keine Doppelten");
+});
+
+test("ulid(): Zeit vorn (sortierbar), Zufall hinten, Randwerte der 80 Bits", () => {
+  const at = new Date("2026-12-09T12:00:00.000Z");
+  assert.equal(ulid(at, () => Buffer.alloc(10, 0x00)).slice(10), "0".repeat(16));
+  assert.equal(ulid(at, () => Buffer.alloc(10, 0xff)).slice(10), "Z".repeat(16));
+  assert.match(ulid(at, () => Buffer.alloc(10, 0xff)), ULID_PATTERN);
+  const later = new Date(at.getTime() + 1000);
+  assert.ok(ulid(at) < ulid(later), "spätere Zeit sortiert hinten");
+  assert.equal(ulid(at, () => Buffer.alloc(10, 0xff)).slice(0, 10), ulid(at, () => Buffer.alloc(10, 0)).slice(0, 10), "gleiche Zeit, gleicher Präfix");
+});

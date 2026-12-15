@@ -110,9 +110,17 @@ export function ulid(now: Date = new Date(), random: (n: number) => Buffer = ran
   let time = now.getTime();
   const timeChars = new Array<string>(10);
   for (let i = 9; i >= 0; i--) { timeChars[i] = CROCKFORD[time % 32]; time = Math.floor(time / 32); }
+  // 80 Zufallsbits ergeben genau 16 Zeichen zu je 5 Bit (nicht 10: ein Byte liefert keine 5 Bit allein).
   const buf = random(10);
   let rand = "";
-  for (let i = 0; i < 10; i++) rand += CROCKFORD[buf[i] & 31];
+  let acc = 0;
+  let bits = 0;
+  for (const byte of buf) {
+    acc = (acc << 8) | byte;
+    bits += 8;
+    while (bits >= 5) { bits -= 5; rand += CROCKFORD[(acc >> bits) & 31]; }
+    acc &= (1 << bits) - 1;
+  }
   return timeChars.join("") + rand;
 }
 
