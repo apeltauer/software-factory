@@ -426,3 +426,111 @@ test("Zuordnung ist deterministisch (mapBatch) und kennt das Zeilenlimit", () =>
   assert.ok(MAX_SOURCE_LINE_BYTES >= 4 * 1024 * 1024);
   assert.ok(loadState(join(tmpdir(), "does-not-exist"), "x") === null);
 });
+
+// ---------- Befund B-3: Zeilen, die das 1-MB-Lesefenster überschreiten ----------
+
+test("Lesefenster: eine Zeile über 1 MB wird vollständig gelesen, die Folgezeile erscheint", () => {
+  const oneMiB = 1024 * 1024;
+  for (const size of [oneMiB, 2 * oneMiB]) {
+    const r = setup();
+    const st = freshState("01JXRN00000000000000000001");
+    const path = join(r.job, "source.jsonl");
+    writeFileSync(path, `${"a".repeat(size)}\n{"ok":1}\n`);
+    const res = readSource(path, st);
+    assert.equal(res.records.length, 2, `${size}: Folgezeile fehlt`);
+    assert.equal(res.records[0].line, 1);
+    assert.equal(res.records[0].bytes, size);
+    assert.equal(res.records[1].line, 2);
+    assert.equal(res.records[1].raw, '{"ok":1}');
+    assert.equal(res.rejections.length, 0);
+    assert.equal(res.eof, true);
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test("Lesefenster: eine Zeile über dem 4-MB-Limit ergibt genau ein line_too_large, die Folgezeile wird gelesen", () => {
+  const size = 5 * 1024 * 1024;
+  const r = setup();
+  const st = freshState("01JXRN00000000000000000001");
+  const path = join(r.job, "source.jsonl");
+  writeFileSync(path, `${"a".repeat(size)}\n{"ok":1}\n`);
+  const res = readSource(path, st);
+  assert.equal(res.rejections.length, 1);
+  assert.equal(res.rejections[0].line, 1);
+  assert.equal(res.rejections[0].reason, "line_too_large");
+  assert.equal(res.rejections[0].bytes, size);
+  assert.equal(res.records.length, 1);
+  assert.equal(res.records[0].line, 2);
+  assert.equal(res.records[0].raw, '{"ok":1}');
+  assert.equal(res.eof, true);
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Lesefenster: eine 2-MB-Zeile blockiert im echten Pump weder Folgezeile noch Drain", () => {
+  const big = JSON.stringify({
+    type: "assistant", uuid: "u2", session_id: "session-0001", timestamp: "2026-12-09T12:00:01.000Z",
+    message: {
+      id: "msg_big", model: "example-model-1", provider: "example-provider", role: "assistant", type: "message",
+      usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: "text", text: "x".repeat(2 * 1024 * 1024) }],
+    },
+    parent_tool_use_id: null,
+  });
+  const r = setup();
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, big, ASSISTANT].join("\n") + "\n");
+  run.finish({ exitCode: 0, status: "approved", ended: true });
+  const messages = run.readEvents().filter((e) => e.type === "agent.message");
+  assert.equal(messages.length, 2, "Folgezeile nach der 2-MB-Zeile fehlt");
+  assert.equal(run.runState.line, 3);
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+// ---------- Befund B-4: eindeutige source_keys bei mehreren Blöcken einer user-Zeile ----------
+
+function mixedUserLine(blocks: unknown[]): string {
+  return JSON.stringify({
+    type: "user", uuid: "u4", session_id: "session-0001", timestamp: "2026-12-09T12:00:02.000Z",
+    message: { role: "user", content: blocks }, parent_tool_use_id: null,
+  });
+}
+
+test("Mehrblock-Zeile: Text und tool_result derselben user-Zeile haben verschiedene source_keys", () => {
+  const r = setup();
+  const use = toolUseLine("call_mixed", "Read", { file_path: "/work/repo/src/main.ts" });
+  const mixed = mixedUserLine([
+    { type: "text", text: "Bitte prüfen" },
+    { type: "tool_result", tool_use_id: "call_mixed", is_error: false, content: "ok" },
+  ]);
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, use, mixed].join("\n") + "\n");
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  const events = run.readEvents();
+  const prompt = events.find((e) => e.type === "agent.prompt")!;
+  const result = events.find((e) => e.type === "agent.tool_result")!;
+  assert.ok(prompt, "agent.prompt fehlt");
+  assert.ok(result, "agent.tool_result fehlt");
+  assert.notEqual(prompt.source_key, result.source_key);
+  const keys = events.map((e) => e.source_key);
+  assert.equal(new Set(keys).size, keys.length, "source_key nicht eindeutig");
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Mehrblock-Zeile: mehrere Textblöcke einer user-Zeile haben verschiedene source_keys", () => {
+  const r = setup();
+  const mixed = mixedUserLine([
+    { type: "text", text: "Erster Teil" },
+    { type: "text", text: "Zweiter Teil" },
+  ]);
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, mixed].join("\n") + "\n");
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  const prompts = run.readEvents().filter((e) => e.type === "agent.prompt");
+  assert.equal(prompts.length, 2);
+  assert.notEqual(prompts[0].source_key, prompts[1].source_key);
+  rmSync(r.dir, { recursive: true, force: true });
+});
+

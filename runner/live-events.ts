@@ -563,34 +563,95 @@ export function readSource(path: string, state: RunState, opts: ReadOptions = {}
     }
     state[inodeF] = inode;
 
-    let offset = state[offF] as number;
-    if (offset >= st.size) { result.eof = true; return result; }
-    const want = Math.min(maxBytes, st.size - offset);
-    const buf = Buffer.alloc(want);
-    let got = 0;
-    while (got < want) { const n = readSync(fd, buf, got, want - got, offset + got); if (n <= 0) break; got += n; }
-    const chunk = buf.subarray(0, got);
-    let start = 0;
-    for (let i = 0; i < chunk.length; i++) {
-      if (chunk[i] !== 0x0a) continue;
-      const lineBytes = chunk.subarray(start, i);
+    const startOffset = state[offF] as number;
+    if (startOffset >= st.size) { result.eof = true; return result; }
+
+    // Je Takt höchstens `maxBytes` lesen. Eine angefangene Zeile wird trotzdem bis zu ihrem
+    // Zeilenende gelesen (bis `maxLine`), damit das Lesefenster eine längere Zeile nicht
+    // dauerhaft am Offset festhält. Ein Takt endet immer an einer Zeilengrenze.
+    let pos = startOffset;
+    let readBytes = 0;
+    let pending: Buffer[] = [];
+    let pendingLen = 0;
+    // Zeile über `maxLine`: bis zum nächsten Zeilenende verwerfen, genau einmal als
+    // `line_too_large` melden. Erst mit dem Zeilenende wird sie gezählt und der Offset gesetzt.
+    let skipping = false;
+    let skipLineNo = 0;
+    let skipBytes = 0;
+
+    const emitLine = (buf: Buffer, bytes: number) => {
       const lineNo = (state[lineF] as number) + 1;
       state[lineF] = lineNo;
-      if (lineBytes.length > maxLine) result.rejections.push({ line: lineNo, reason: "line_too_large", bytes: lineBytes.length });
-      else result.records.push({ line: lineNo, raw: lineBytes.toString("utf8"), bytes: lineBytes.length });
-      start = i + 1;
-      state[offF] = offset + i + 1; // erst hinter einer vollständigen Zeile
-    }
-    if (start < chunk.length) {
-      // Unvollständige letzte Zeile: nicht lesen, nicht als verarbeitet markieren.
-      if (chunk.length - start > maxLine) {
-        // Überschreitet schon der Puffer eine Zeile ohne Zeilenende: bis zum Zeilenende verwerfen.
-        const lineNo = (state[lineF] as number) + 1;
-        state[lineF] = lineNo;
-        result.rejections.push({ line: lineNo, reason: "line_too_large", bytes: chunk.length - start });
-        state[offF] = offset + chunk.length;
+      if (bytes > maxLine) result.rejections.push({ line: lineNo, reason: "line_too_large", bytes });
+      else result.records.push({ line: lineNo, raw: buf.toString("utf8"), bytes });
+    };
+
+    while (pos < st.size) {
+      // An einer Zeilengrenze beendet das Budget den Takt; mitten in einer Zeile wird sie
+      // erst abgeschlossen, damit der Offset nicht vor derselben Zeile stehen bleibt.
+      if (!skipping && pendingLen === 0 && readBytes >= maxBytes) break;
+      const want = Math.min(maxBytes, st.size - pos);
+      const buf = Buffer.alloc(want);
+      let got = 0;
+      while (got < want) { const n = readSync(fd, buf, got, want - got, pos + got); if (n <= 0) break; got += n; }
+      if (got === 0) break;
+      const chunk = buf.subarray(0, got);
+      const chunkStart = pos;
+      pos += got;
+      readBytes += got;
+
+      let start = 0;
+      while (start < chunk.length) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        if (skipping) {
+          skipBytes += nl - start;
+          state[lineF] = skipLineNo;
+          result.rejections.push({ line: skipLineNo, reason: "line_too_large", bytes: skipBytes });
+          skipping = false;
+          state[offF] = chunkStart + nl + 1;
+          start = nl + 1;
+          continue;
+        }
+        const segment = chunk.subarray(start, nl);
+        if (pendingLen > 0) {
+          pending.push(segment);
+          const lineBuf = Buffer.concat(pending, pendingLen + segment.length);
+          emitLine(lineBuf, lineBuf.length);
+          pending = [];
+          pendingLen = 0;
+        } else {
+          emitLine(segment, segment.length);
+        }
+        state[offF] = chunkStart + nl + 1; // erst hinter einer vollständigen Zeile
+        start = nl + 1;
+      }
+
+      const rest = chunk.subarray(start);
+      // Budget an einer Zeilengrenze erschöpft: der Rest beginnt eine neue Zeile und wird erst
+      // im nächsten Takt gelesen. Läuft die angefangene (oder zu lange) Zeile weiter, wird sie
+      // erst zu Ende gelesen, damit der Offset nicht vor derselben Zeile stehen bleibt.
+      const atLineBoundary = rest.length === 0 || (pendingLen === 0 && start > 0);
+      if (!skipping && atLineBoundary && readBytes >= maxBytes) break;
+      if (rest.length > 0) {
+        if (skipping) {
+          skipBytes += rest.length;
+        } else if (pendingLen + rest.length > maxLine) {
+          // Überschreitet die Zeile das Limit ohne Zeilenende in Sicht: Rest verwerfen.
+          skipLineNo = (state[lineF] as number) + 1;
+          skipBytes = pendingLen + rest.length;
+          pending = [];
+          pendingLen = 0;
+          skipping = true;
+        } else {
+          pending.push(rest);
+          pendingLen += rest.length;
+        }
       }
     }
+
+    // Eine angefangene, noch nicht beendete Zeile bleibt unverarbeitet: der Offset steht
+    // weiterhin auf ihrem Anfang, der nächste Takt liest sie erneut.
     result.eof = (state[offF] as number) >= st.size;
     return result;
   } catch {
@@ -806,19 +867,21 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
     ensureInvocation(true);
     const message = isObj(ev.message) ? ev.message : {};
     const content = Array.isArray(message.content) ? message.content : [];
-    const toolResults = content.filter((b) => isObj(b) && b.type === "tool_result");
-    const multi = toolResults.length > 1;
+    // Bei mehreren Blöcken einer Zeile trägt jedes Ereignis seinen Blockindex, damit
+    // `source_key` je Ereignis eindeutig bleibt (Vertrag §11.4).
+    const multi = content.length > 1;
     content.forEach((block, index) => {
       if (!isObj(block)) return;
       if (block.type === "text" && typeof block.text === "string") {
+        const key = multi ? `${sourceKey}#${index}` : sourceKey;
         out.push({
           ...base({ agent_instance_id: agentInstance(ev, "line") }),
-          type: "agent.prompt", source_key: sourceKey,
+          type: "agent.prompt", source_key: key,
           payload: {
             ...(typeof ev.uuid === "string" ? { source_uuid: ev.uuid } : {}),
             ...(typeof ev.isSynthetic === "boolean" ? { is_synthetic: ev.isSynthetic } : {}),
           },
-          content: ctx.putContent(sourceKey, index, "prompt", block.text),
+          content: ctx.putContent(key, index, "prompt", block.text),
         } as EventDraft);
       } else if (block.type === "tool_result") {
         const text = typeof block.content === "string"
