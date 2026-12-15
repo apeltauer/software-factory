@@ -188,6 +188,11 @@ write_tickets_created() {
     log "Ticketliste nicht gemeldet: Zeile überschreitet 4096 Bytes"
     return 0
   fi
+  # Wie factory-report: das Verzeichnis kann fehlen (z. B. eigener FACTORY_WORK); ein Fehler schreibt keine Zeile.
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    log "Ticketliste nicht gemeldet: Verzeichnis nicht anlegbar"
+    return 0
+  fi
   if ! printf '%s\n' "$line" >> "$dir/factory-events.jsonl" 2>/dev/null; then
     log "Ticketliste nicht gemeldet: Datei nicht schreibbar"
     return 0
@@ -197,8 +202,10 @@ write_tickets_created() {
 }
 
 # Zeile nur nach erfolgreichem /to-tickets (CODE 0) und ohne gemeldeten Endstand (Rückfrage/Fehler).
+# Im geschützten Pfad (GUARDED=1/Dateimodus) gibt es keinen gh-Aufruf und keine Zeile (#175).
 maybe_write_tickets_created() {
   local code=$1
+  [ "${FACTORY_REPORT_MODE:-}" = file ] && return 0
   if [ "$code" -ne 0 ]; then return 0; fi
   if reported_end; then return 0; fi
   write_tickets_created "$2" "$3" "${4:-${FACTORY_WORK:-/work}}"

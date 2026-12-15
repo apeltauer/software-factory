@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, clearRunSources, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -51,6 +51,17 @@ test("writeJobFile ersetzt einen Symlink, statt in sein Ziel zu schreiben", () =
   assert.equal(readFileSync(join(d, "ziel.txt"), "utf8"), "unverändert");
   assert.ok(lstatSync(join(d, "prompt.md")).isFile());
   assert.equal(readFileSync(join(d, "prompt.md"), "utf8"), "Auftrag");
+});
+
+test("clearRunSources entfernt die Quellen des Vorlaufs, tickets.json bleibt", () => {
+  const d = tmp();
+  const files = ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl", "tickets.json"];
+  for (const f of files) writeFileSync(join(d, f), "x");
+  clearRunSources(d);
+  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl"]) {
+    assert.ok(!existsSync(join(d, f)), `${f} entfernt`);
+  }
+  assert.ok(existsSync(join(d, "tickets.json")), "tickets.json bleibt liegen");
 });
 
 test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
