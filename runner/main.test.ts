@@ -1058,3 +1058,18 @@ test("Quelltext-Wache: in tickRepo bleibt kein PR-Aufruf und kein Start an das I
   assert.match(src, /imageFor\(cfg, plan\.imageRepo\)/);
   assert.match(tick, /workOf\(issue\.number\) === repo \? ciSettingsFor/);
 });
+
+// ---------- factory-report schreibt die Statusdatei nach FACTORY_WORK, nie fest nach /work ----------
+// Im Job-Container ist /work das echte Arbeitsverzeichnis, und factory-verify führt diese Testsuite dort aus.
+// Ein fest verdrahtetes /work/status.json würde die Statusdatei des laufenden Jobs mit Testdaten überschreiben
+// (Folge: "Der Lauf hat kein Ergebnis gemeldet", obwohl der Agent fertig war).
+
+test("factory-report schreibt status.json nach FACTORY_WORK (Standard bleibt /work)", { skip: !jqAvailable && "jq fehlt" }, () => {
+  const { dir, bin } = scriptDir();
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\nexit 0\n`, { mode: 0o755 });
+  const r = sh(bin, dir, [join(bin, "factory-report"), "implementing", "Tickets werden umgesetzt"], { REPO: TGT_ISSUE_REPO, ISSUE_REPO: "", ISSUE: "57", PHASE: "build", WORKFLOW: "starter-kit" });
+  assert.equal(r.status, 0, r.stderr);
+  const written = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+  assert.equal(typeof written.status, "string");
+  assert.match(readFileSync(join(bin, "factory-report"), "utf8"), /"\$\{FACTORY_WORK:-\/work\}\/status\.json"/, "Standard bleibt /work");
+});
