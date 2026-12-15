@@ -803,3 +803,258 @@ test("selectTasks: pro Elternteil genau eine Abfrage, gemischte Liste behält di
   assert.deepEqual(tasks.map((t) => t.number), [75, 7, 76]);
   assert.deepEqual(asked.sort(), [3, 74]);
 });
+
+// ---------- Ziel-Repository (Issue-Repository ≠ Repository mit dem Code) ----------
+import {
+  assignTargets, findMergedPr, launchPlan, loadConfig, resolveTarget, targetLines, validateTargetRepos, verifyTargetAccess,
+} from "./main.ts";
+import { buildDockerArgs } from "./ci-docker.ts";
+
+const TGT_ISSUE_REPO = "apeltauer/software-factory-management";
+const TGT_WORK_REPO = "apeltauer/software-factory";
+const targetCfg = (extra: Partial<Config> = {}): Config =>
+  ({ repos: [TGT_ISSUE_REPO], label: "factory", workflow: "pocock", allowedUsers: ["apeltauer"], targetRepos: { [TGT_ISSUE_REPO]: [TGT_WORK_REPO] }, ...extra }) as unknown as Config;
+const tgtIssue = (body: string, author: string | null = "apeltauer", number = 76) =>
+  ({ number, title: "L9-E2", body, url: "u", labels: [{ name: "factory" }], comments: [], author: author ? { login: author } : null }) as never;
+
+test("validateTargetRepos: gültige Allowlist, fehlende Angabe und alle Fehlerformen", () => {
+  assert.doesNotThrow(() => validateTargetRepos({ repos: [TGT_ISSUE_REPO], targetRepos: undefined }));
+  assert.doesNotThrow(() => validateTargetRepos({ repos: [TGT_ISSUE_REPO], targetRepos: { [TGT_ISSUE_REPO]: [TGT_WORK_REPO] } }));
+  const bad: [string, unknown][] = [
+    ["Array", [TGT_WORK_REPO]],
+    ["Issue-Repository nicht konfiguriert", { "a/b": [TGT_WORK_REPO] }],
+    ["leere Liste", { [TGT_ISSUE_REPO]: [] }],
+    ["kein Array", { [TGT_ISSUE_REPO]: TGT_WORK_REPO }],
+    ["ungültiger Name", { [TGT_ISSUE_REPO]: ["kein-repo"] }],
+    ["Pfadtrick", { [TGT_ISSUE_REPO]: ["a/b/c"] }],
+    ["eigenes Repository", { [TGT_ISSUE_REPO]: [TGT_ISSUE_REPO.toUpperCase()] }],
+    ["Zahl", { [TGT_ISSUE_REPO]: [5] }],
+  ];
+  for (const [why, targetRepos] of bad) assert.throws(() => validateTargetRepos({ repos: [TGT_ISSUE_REPO], targetRepos } as never), undefined, why);
+});
+
+test("loadConfig: eine ungültige Allowlist verhindert den Start, eine gültige wird übernommen", () => {
+  const write = (c: unknown) => { const f = join(tmp(), "c.json"); writeFileSync(f, JSON.stringify(c)); return f; };
+  assert.throws(() => loadConfig(write({ repos: [TGT_ISSUE_REPO], targetRepos: { [TGT_ISSUE_REPO]: [TGT_ISSUE_REPO] } })));
+  assert.deepEqual(loadConfig(write({ repos: [TGT_ISSUE_REPO], targetRepos: { [TGT_ISSUE_REPO]: [TGT_WORK_REPO] } })).targetRepos, { [TGT_ISSUE_REPO]: [TGT_WORK_REPO] });
+  assert.equal(loadConfig(write({ repos: [TGT_ISSUE_REPO] })).targetRepos, undefined);
+});
+
+test("targetLines: nur Zeilen am Zeilenanfang, ungültige Formen werden gemeldet", () => {
+  assert.deepEqual(targetLines("a\nZiel-Repository: x/y\nb"), ["x/y"]);
+  assert.deepEqual(targetLines("Ziel-Repository:x/y\r\nZiel-Repository:  a/b  "), ["x/y", "a/b"]);
+  assert.deepEqual(targetLines("Ziel-Repository: kein-name"), [null]);
+  assert.deepEqual(targetLines("Ziel-Repository: x/y extra"), [null]);
+  assert.deepEqual(targetLines("Hinweis: Ziel-Repository: x/y"), []);
+  assert.deepEqual(targetLines("  Ziel-Repository: x/y"), []);
+});
+
+test("resolveTarget: ohne Zeile oder mit dem eigenen Repository bleibt alles im Issue-Repository", () => {
+  setFactoryLogin("factory-bot");
+  assert.deepEqual(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue("kein Ziel")), { work: TGT_ISSUE_REPO });
+  assert.deepEqual(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_ISSUE_REPO}`)), { work: TGT_ISSUE_REPO });
+  assert.deepEqual(resolveTarget(targetCfg({ targetRepos: undefined }), TGT_ISSUE_REPO, tgtIssue("x")), { work: TGT_ISSUE_REPO });
+});
+
+test("resolveTarget: erlaubtes Ziel von berechtigter Person; Schreibweise der Allowlist gilt", () => {
+  setFactoryLogin("factory-bot");
+  assert.deepEqual(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`)), { work: TGT_WORK_REPO });
+  assert.deepEqual(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO.toUpperCase()}`)), { work: TGT_WORK_REPO });
+  assert.deepEqual(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "factory-bot")), { work: TGT_WORK_REPO });
+});
+
+test("resolveTarget: alles andere wird abgelehnt und fällt nie auf das eigene Repository zurück", () => {
+  setFactoryLogin("factory-bot");
+  const refused = (r: unknown) => assert.ok(typeof r === "object" && r !== null && "error" in r, JSON.stringify(r));
+  refused(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue("Ziel-Repository: evil/upstream")));            // nicht in der Allowlist
+  refused(resolveTarget(targetCfg({ targetRepos: undefined }), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`))); // keine Allowlist
+  refused(resolveTarget(targetCfg({ targetRepos: { other: [TGT_WORK_REPO] } as never }), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`)));
+  refused(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "fremd")));        // Autor nicht berechtigt
+  refused(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, null)));           // Autor unbekannt
+  refused(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}\nZiel-Repository: evil/x`))); // zwei Ziele
+  refused(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue("Ziel-Repository: kaputt")));                   // ungültiges Format
+  refused(resolveTarget(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}\nZiel-Repository: nein`)));
+});
+
+test("verifyTargetAccess: nur Schreibrechte, nicht archiviert; jeder Lesefehler sperrt; Ergebnis wird kurz gemerkt", async () => {
+  const run = (a: unknown, cache = new Map()) => verifyTargetAccess(async () => { if (a instanceof Error) throw a; return a as never; }, TGT_WORK_REPO, 1000, cache);
+  for (const perm of ["WRITE", "MAINTAIN", "ADMIN"]) assert.equal((await run({ viewerPermission: perm })).ok, true, perm);
+  for (const perm of ["READ", "TRIAGE", "", undefined]) assert.equal((await run({ viewerPermission: perm })).ok, false, String(perm));
+  assert.equal((await run({ viewerPermission: "ADMIN", isArchived: true })).ok, false);
+  assert.equal((await run(new Error("HTTP 502"))).ok, false);
+  const cache = new Map(); let calls = 0;
+  const read = async () => { calls++; return { viewerPermission: "WRITE" }; };
+  await verifyTargetAccess(read, TGT_WORK_REPO, 1000, cache); await verifyTargetAccess(read, TGT_WORK_REPO, 200_000, cache);
+  assert.equal(calls, 1);                                   // innerhalb von 5 Minuten gemerkt
+  await verifyTargetAccess(read, TGT_WORK_REPO, 400_000, cache);
+  assert.equal(calls, 2);                                   // danach neu geprüft
+  const failing = new Map(); let n = 0;
+  const bad = async () => { n++; throw new Error("x"); };
+  await verifyTargetAccess(bad, TGT_WORK_REPO, 0, failing); await verifyTargetAccess(bad, TGT_WORK_REPO, 30_000, failing); await verifyTargetAccess(bad, TGT_WORK_REPO, 70_000, failing);
+  assert.equal(n, 2);                                       // Fehler nur 1 Minute gemerkt
+});
+
+test("assignTargets: erfolgreiche repositoryübergreifende Zuordnung, Reihenfolge und Issues ohne Ziel bleiben erhalten", async () => {
+  setFactoryLogin("factory-bot");
+  const rejected: number[] = [];
+  const deps = { access: async () => ({ ok: true, why: "" }), reject: async (i: { number: number }) => { rejected.push(i.number); } };
+  const r = await assignTargets(targetCfg(), TGT_ISSUE_REPO, [tgtIssue("normal", "apeltauer", 10), tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "apeltauer", 76), tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "apeltauer", 77)], deps as never);
+  assert.deepEqual(r.issues.map((i) => i.number), [10, 76, 77]);
+  assert.deepEqual([...r.work], [[76, TGT_WORK_REPO], [77, TGT_WORK_REPO]]);
+  assert.deepEqual(rejected, []);
+});
+
+test("assignTargets: ungültige oder nicht schreibbare Ziele starten nie und werden genau einmal gemeldet", async () => {
+  setFactoryLogin("factory-bot");
+  const rejected: [number, string][] = [];
+  const deps = (ok: boolean) => ({ access: async () => ({ ok, why: "kein Schreibrecht" }), reject: async (i: { number: number }, why: string) => { rejected.push([i.number, why]); } });
+  const bad = [tgtIssue("Ziel-Repository: evil/x", "apeltauer", 1), tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "fremd", 2), tgtIssue("Ziel-Repository: kaputt", "apeltauer", 3)];
+  const r1 = await assignTargets(targetCfg(), TGT_ISSUE_REPO, bad, deps(true) as never);
+  assert.deepEqual(r1.issues, []);
+  assert.equal(r1.work.size, 0);
+  assert.deepEqual(rejected.map(([n]) => n), [1, 2, 3]);
+  rejected.length = 0;
+  const r2 = await assignTargets(targetCfg(), TGT_ISSUE_REPO, [tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "apeltauer", 5), tgtIssue("ok", "apeltauer", 6)], deps(false) as never);
+  assert.deepEqual(r2.issues.map((i) => i.number), [6]);        // 5 abgelehnt wegen fehlender Berechtigung, 6 ohne Ziel läuft weiter
+  assert.deepEqual(rejected, [[5, "kein Schreibrecht"]]);
+});
+
+test("assignTargets: ein Fehler beim Melden lässt das Issue trotzdem nicht starten", async () => {
+  setFactoryLogin("factory-bot");
+  const deps = { access: async () => ({ ok: true, why: "" }), reject: async () => { throw new Error("GitHub down"); } };
+  const r = await assignTargets(targetCfg(), TGT_ISSUE_REPO, [tgtIssue("Ziel-Repository: evil/x")], deps as never);
+  assert.deepEqual(r.issues, []);
+});
+
+test("buildPrompt: bei Ziel-Repository stehen beide Repositories und die Issue-Referenz im Auftrag; ohne Ziel bleibt alles wie bisher", () => {
+  const cfg = targetCfg();
+  const issue = tgtIssue("Text", "apeltauer", 76);
+  const same = buildPrompt(cfg, TGT_ISSUE_REPO, issue, "build", "new");
+  assert.match(same, /- Repo: apeltauer\/software-factory-management\n- Issue: #76 /);
+  assert.equal(same, buildPrompt(cfg, TGT_ISSUE_REPO, issue, "build", "new", undefined, undefined, TGT_ISSUE_REPO));
+  const cross = buildPrompt(cfg, TGT_ISSUE_REPO, issue, "build", "new", undefined, undefined, TGT_WORK_REPO);
+  assert.match(cross, new RegExp(`Issue-Repository .*: ${TGT_ISSUE_REPO}`));
+  assert.match(cross, new RegExp(`Ziel-Repository .*: ${TGT_WORK_REPO}`));
+  assert.match(cross, new RegExp(`- Issue: ${TGT_ISSUE_REPO}#76 `));
+  assert.match(cross, /- Branch: factory\/76/);
+});
+
+const tgtDockerInput = (extra: Record<string, unknown> = {}) => ({
+  guarded: false, name: "sf-x-76", repo: TGT_ISSUE_REPO, issue: 76, phase: "build", mode: "new", model: "opus", workflow: "pocock",
+  limits: ["--memory", "3g"], authVar: "CLAUDE_CODE_OAUTH_TOKEN", workDir: "/var/lib/software-factory/jobs/x", scenariosDir: "/var/lib/software-factory/scenarios/x", image: "img", ...extra,
+}) as never;
+
+test("buildDockerArgs: ohne Ziel unverändert, mit Ziel REPO=Ziel, ISSUE_REPO und Label; geschützte Kette lehnt ein Ziel ab", () => {
+  const plain = buildDockerArgs(tgtDockerInput());
+  assert.deepEqual(buildDockerArgs(tgtDockerInput({ work: TGT_ISSUE_REPO })), plain);           // gleiches Repository = kein Unterschied
+  assert.ok(plain.includes(`REPO=${TGT_ISSUE_REPO}`) && !plain.some((a) => a.startsWith("ISSUE_REPO=")) && !plain.some((a) => a.startsWith("sf.work=")));
+  const cross = buildDockerArgs(tgtDockerInput({ work: TGT_WORK_REPO }));
+  assert.ok(cross.includes(`REPO=${TGT_WORK_REPO}`) && cross.includes(`ISSUE_REPO=${TGT_ISSUE_REPO}`) && cross.includes(`sf.work=${TGT_WORK_REPO}`) && cross.includes(`sf.repo=${TGT_ISSUE_REPO}`));
+  assert.ok(!cross.includes(`REPO=${TGT_ISSUE_REPO}`));
+  assert.ok(cross.includes("ISSUE=76") && cross.includes("BRANCH=factory/76"));
+  assert.throws(() => buildDockerArgs(tgtDockerInput({ work: "kein repo" })));
+  assert.throws(() => buildDockerArgs(tgtDockerInput({ work: TGT_WORK_REPO, guarded: true, runId: "r1", uid: 1000, mountRoot: "/var/lib/software-factory" })));
+});
+
+// ----- Shell: Entrypoint und factory-report mit zwei Repositories -----
+const TGT_ENTRY = join(import.meta.dirname, "..", "image", "entrypoint.sh");
+function tgtStepText(env: Record<string, string>, step: string) {
+  const dir = tmp(); mkdirSync(join(dir, "steps"));
+  writeFileSync(join(dir, "steps", "t.md"), step);
+  const entry = lf(TGT_ENTRY);
+  const header = entry.match(/^: "\$\{REPO:\?\}".*\n(?:#.*\n)?ISSUE_REPO=.*\n.*ISSUE_REPO_PREFIX=.*\n/m)?.[0];
+  const fn = entry.match(/^step_text\(\) \{.*\}$/m)?.[0]?.replace("/factory/workflows/$WORKFLOW/steps/$1.md", `${dir.replace(/\\/g, "/")}/steps/$1.md`);
+  assert.ok(header && fn, "Entrypoint enthält Kopf und step_text");
+  return spawnSync("bash", ["-c", `set -euo pipefail\n${header}\nDEFAULT_BRANCH=main\n${fn}\nstep_text t`], { encoding: "utf8", env: { ...process.env, ...env } });
+}
+const TGT_STEP = "Branch factory/$ISSUE. PR-Text: `Closes #$ISSUE` und `Refs $ISSUE_REPO_PREFIX#<ticket>`. Basis $FACTORY_DEFAULT_BRANCH.";
+
+test("Entrypoint: im eigenen Repository bleibt der PR-Text wie bisher", () => {
+  const r = tgtStepText({ REPO: TGT_ISSUE_REPO, ISSUE: "57", BRANCH: "factory/57" }, TGT_STEP);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "Branch factory/57. PR-Text: `Closes #57` und `Refs #<ticket>`. Basis main.");
+});
+
+test("Entrypoint: mit Ziel-Repository verweisen Closes und Refs auf das Issue-Repository, der Branch bleibt die Nummer", () => {
+  const r = tgtStepText({ REPO: TGT_WORK_REPO, ISSUE_REPO: TGT_ISSUE_REPO, ISSUE: "76", BRANCH: "factory/76" }, TGT_STEP);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `Branch factory/76. PR-Text: \`Closes ${TGT_ISSUE_REPO}#76\` und \`Refs ${TGT_ISSUE_REPO}#<ticket>\`. Basis main.`);
+});
+
+test("Entrypoint: Klonen und PR im Ziel, Issue-Aufrufe im Issue-Repository (statische Prüfung)", () => {
+  const e = lf(TGT_ENTRY);
+  assert.match(e, /gh repo clone "\$REPO" repo/);
+  assert.match(e, /gh repo view "\$REPO" --json defaultBranchRef/);
+  assert.match(e, /ISSUE_URL="https:\/\/github\.com\/\$ISSUE_REPO\/issues\/\$ISSUE"/);
+  assert.match(e, /gh issue view "\$ISSUE" -R "\$ISSUE_REPO" --json subIssues/);
+  assert.doesNotMatch(e, /gh issue [a-z]+ "\$ISSUE" -R "\$REPO"/);
+});
+
+test("factory-report: Issue-Status und Kommentare im Issue-Repository, PR-Kommentar im Ziel-Repository", { skip: !jqAvailable && "jq fehlt" }, () => {
+  const { dir, bin } = scriptDir();
+  const calls = join(dir, "gh.log");
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\necho "$*" >> "${calls.replace(/\\/g, "/")}"\nexit 0\n`, { mode: 0o755 });
+  const body = join(dir, "report.md"); writeFileSync(body, "Befund");
+  const env = { REPO: TGT_WORK_REPO, ISSUE_REPO: TGT_ISSUE_REPO, ISSUE: "76", PHASE: "accept", WORKFLOW: "starter-kit" };
+  sh(bin, dir, [join(bin, "factory-report"), "accepted", "ok", "--pr", "https://github.com/apeltauer/software-factory/pull/9", "--body-file", body], env);
+  const log = readFileSync(calls, "utf8").split("\n").filter(Boolean);
+  assert.ok(log.some((l) => l.startsWith(`issue edit 76 -R ${TGT_ISSUE_REPO}`)), log.join("\n"));
+  assert.ok(log.some((l) => l.startsWith(`issue comment 76 -R ${TGT_ISSUE_REPO}`)), log.join("\n"));
+  assert.ok(log.some((l) => l.startsWith(`pr comment 9 -R ${TGT_WORK_REPO}`)), log.join("\n"));
+  assert.ok(!log.some((l) => l.startsWith("issue ") && new RegExp(`-R ${TGT_WORK_REPO}( |$)`).test(l)), "kein Issue-Aufruf im Ziel-Repository");
+});
+
+test("factory-report ohne ISSUE_REPO verhält sich wie bisher (alles im selben Repository)", { skip: !jqAvailable && "jq fehlt" }, () => {
+  const { dir, bin } = scriptDir();
+  const calls = join(dir, "gh.log");
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\necho "$*" >> "${calls.replace(/\\/g, "/")}"\nexit 0\n`, { mode: 0o755 });
+  sh(bin, dir, [join(bin, "factory-report"), "accepted", "ok", "--pr", "https://x/pull/9"], { REPO: TGT_ISSUE_REPO, ISSUE: "57", PHASE: "accept", WORKFLOW: "starter-kit" });
+  const log = readFileSync(calls, "utf8");
+  assert.match(log, new RegExp(`issue edit 57 -R ${TGT_ISSUE_REPO}`));
+  assert.doesNotMatch(log, /-R apeltauer\/software-factory\b(?!-)/);
+});
+
+test("launchPlan: das Ziel bestimmt das Image, das Issue-Repository Container, Verzeichnis und Label sf.repo", () => {
+  const cfg = targetCfg({ model: "opus", containerMemory: "3g" });
+  const issue = tgtIssue("x", "apeltauer", 76);
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  const cross = launchPlan(cfg, TGT_ISSUE_REPO, issue, "build", "new", TGT_WORK_REPO, "/var/lib/software-factory/jobs/j", "/var/lib/software-factory/scenarios/j", env);
+  assert.equal(cross.imageRepo, TGT_WORK_REPO);
+  assert.equal(cross.name, "sf-apeltauer-software-factory-management-76");
+  const args = buildDockerArgs({ ...cross.input, image: "img" });
+  assert.ok(args.includes(`sf.repo=${TGT_ISSUE_REPO}`) && args.includes(`sf.work=${TGT_WORK_REPO}`) && args.includes(`REPO=${TGT_WORK_REPO}`) && args.includes(`ISSUE_REPO=${TGT_ISSUE_REPO}`));
+  const same = launchPlan(cfg, TGT_ISSUE_REPO, issue, "build", "new", TGT_ISSUE_REPO, "/var/lib/software-factory/jobs/j", "/var/lib/software-factory/scenarios/j", env);
+  assert.equal(same.imageRepo, TGT_ISSUE_REPO);
+  assert.ok(!("work" in same.input));
+  assert.ok(!buildDockerArgs({ ...same.input, image: "img" }).some((a) => a.startsWith("sf.work=") || a.startsWith("ISSUE_REPO=")));
+});
+
+test("findMergedPr: gesucht wird im Ziel-Repository; bei unklarer oder abgelehnter Zuordnung wird nichts gefunden", async () => {
+  setFactoryLogin("factory-bot");
+  const asked: string[] = [];
+  const find = async (repo: string) => { asked.push(repo); return { headRefOid: "abc" }; };
+  assert.deepEqual(await findMergedPr(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`), find), { headRefOid: "abc" });
+  assert.deepEqual(await findMergedPr(targetCfg(), TGT_ISSUE_REPO, tgtIssue("ohne Ziel"), find), { headRefOid: "abc" });
+  assert.deepEqual(asked, [TGT_WORK_REPO, TGT_ISSUE_REPO]);
+  asked.length = 0;
+  assert.equal(await findMergedPr(targetCfg(), TGT_ISSUE_REPO, tgtIssue("Ziel-Repository: evil/x"), find), undefined);
+  assert.equal(await findMergedPr(targetCfg(), TGT_ISSUE_REPO, tgtIssue(`Ziel-Repository: ${TGT_WORK_REPO}`, "fremd"), find), undefined);
+  assert.deepEqual(asked, []);
+});
+
+test("Quelltext-Wache: in tickRepo bleibt kein PR-Aufruf und kein Start an das Issue-Repository gebunden", () => {
+  const src = lf(join(import.meta.dirname, "main.ts"));
+  const tick = src.slice(src.indexOf("async function tickRepo"), src.indexOf("async function tick(cfg"));
+  assert.ok(tick.length > 1000, "tickRepo gefunden");
+  assert.doesNotMatch(tick, /findPr\(repo,/);
+  const launches = tick.match(/await launch\([^;]*;/gs) ?? [];
+  assert.equal(launches.length, 2);
+  for (const l of launches) assert.match(l, /workOf\(issue\.number\)/);
+  assert.match(tick, /assignTargets\(cfg, repo, selected/);
+  assert.match(tick, /const issues: Issue\[\] = assigned\.issues;/);
+  assert.match(tick, /const workOf = \(n: number\) => assigned\.work\.get\(n\) \?\? repo;/);
+  assert.match(tick, /findMergedPr\(cfg, repo, issue\)/);
+  assert.match(src, /const plan = launchPlan\(/);
+  assert.match(src, /imageFor\(cfg, plan\.imageRepo\)/);
+  assert.match(tick, /workOf\(issue\.number\) === repo \? ciSettingsFor/);
+});
