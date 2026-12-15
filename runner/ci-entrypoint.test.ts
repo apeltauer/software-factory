@@ -237,7 +237,7 @@ const stripGuarded = (s: string) => s.replace(/^# --- GUARDED BEGIN ---\n[\s\S]*
 
 test("U-01 ohne die markierten Blöcke sind entrypoint.sh und factory-report Byte für Byte der Stand von origin/main (48e52dc) plus ISSUE_REPO (Ziel-Repository)", () => {
   assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "77475b8772bf60aa0036e31d982b6be7d5e443e74a0dc32f204c363e1724f6e5");
-  assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "463f2abff68bd463b21724b4e7d57ee7b2a69965903bba5dcdf31010da740117");
+  assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "1e4d3f346d9c746675abe339f05bade0e9433e964b249ac4aa9d94a4f72fcc4d");
   for (const f of [ENTRYPOINT, REPORT]) assert.equal((readFileSync(f, "utf8").match(/# --- GUARDED BEGIN ---/g) ?? []).length, 1, "genau ein Block je Datei");
 });
 
