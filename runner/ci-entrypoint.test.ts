@@ -178,27 +178,80 @@ const result = (w: World) => JSON.parse(readFileSync(join(w.dir, "result.json"),
 
 const EVENTS_FILE = "factory-events.jsonl";
 const events = (w: World) => join(w.dir, EVENTS_FILE);
-const SCHEMA = JSON.parse(readFileSync(join(ROOT, "docs/contracts/live-events/v1/factory-events.schema.json"), "utf8"));
-const WRITTEN_AT = new RegExp(SCHEMA.properties.written_at.pattern);
-const schemaViolations = (raw: string, line: Record<string, unknown>): string[] => {
+// Ein Loader für beide Testgruppen (#174/#175): die Grenzen kommen aus der Vertragsdatei, keine neue Dependency.
+const FACTORY_EVENTS_SCHEMA = JSON.parse(readFileSync(join(ROOT, "docs/contracts/live-events/v1/factory-events.schema.json"), "utf8"));
+const WRITTEN_AT = new RegExp(FACTORY_EVENTS_SCHEMA.properties.written_at.pattern);
+/** Alle Abweichungen einer Zeile vom Schema; leere Liste heißt gültig. Akzeptiert Rohzeile oder geparstes Objekt. */
+function eventViolations(line: string | Record<string, unknown>): string[] {
   const bad: string[] = [];
-  const properties = SCHEMA.properties as Record<string, unknown>;
-  for (const k of Object.keys(line)) if (!(k in properties)) bad.push(`Feld nicht erlaubt: ${k}`);
-  for (const req of SCHEMA.required as string[]) if (!(req in line)) bad.push(`Pflichtfeld fehlt: ${req}`);
-  if (!(SCHEMA.properties.kind.enum as string[]).includes(line.kind as string)) bad.push(`kind ungültig: ${String(line.kind)}`);
-  if (typeof line.written_at !== "string" || !WRITTEN_AT.test(line.written_at as string)) bad.push(`written_at ungültig: ${String(line.written_at)}`);
-  if (line.kind === "tickets_created") {
-    if (!("tickets" in line)) bad.push("tickets fehlt bei tickets_created");
-    if ("ticket_number" in line) bad.push("ticket_number verboten bei tickets_created");
-  } else if (line.kind === "ticket_started" || line.kind === "ticket_finished") {
-    if (!("ticket_number" in line)) bad.push("ticket_number fehlt");
-    if ("tickets" in line) bad.push("tickets verboten bei ticket_*");
-    const min = SCHEMA.properties.ticket_number.minimum as number;
-    if (!Number.isInteger(line.ticket_number) || (line.ticket_number as number) < min) bad.push(`ticket_number ungültig: ${String(line.ticket_number)}`);
+  const raw = typeof line === "string" ? line : JSON.stringify(line);
+  let ev: Record<string, unknown>;
+  if (typeof line === "string") {
+    try { ev = JSON.parse(line) as Record<string, unknown>; } catch { return ["kein gültiges JSON"]; }
+  } else {
+    ev = line;
+  }
+  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return ["Zeile ist kein Objekt"];
+  const properties = FACTORY_EVENTS_SCHEMA.properties as Record<string, { enum?: string[]; pattern?: string; minimum?: number }>;
+  for (const k of Object.keys(ev)) if (!(k in properties)) bad.push(`Feld nicht erlaubt: ${k}`);
+  for (const req of FACTORY_EVENTS_SCHEMA.required as string[]) if (!(req in ev)) bad.push(`Pflichtfeld fehlt: ${req}`);
+  if (!(properties.kind.enum as string[]).includes(ev.kind as string)) bad.push(`kind ungültig: ${String(ev.kind)}`);
+  if (typeof ev.written_at !== "string" || !WRITTEN_AT.test(ev.written_at)) bad.push(`written_at ungültig: ${String(ev.written_at)}`);
+  if (ev.kind === "tickets_created") {
+    if (!("tickets" in ev)) bad.push("tickets fehlt bei tickets_created");
+    if ("ticket_number" in ev) bad.push("ticket_number verboten bei tickets_created");
+    if ("tickets" in ev && !Array.isArray(ev.tickets)) bad.push("tickets ist keine Liste");
+    const defs = FACTORY_EVENTS_SCHEMA.$defs as {
+      tickets: { maxItems: number };
+      ticket_item: { required: string[]; properties: { number: { minimum: number }; title: { minLength: number; maxLength: number } } };
+    };
+    if (Array.isArray(ev.tickets)) {
+      if (ev.tickets.length > defs.tickets.maxItems) bad.push(`mehr als ${defs.tickets.maxItems} Tickets`);
+      for (const t of ev.tickets) {
+        if (!t || typeof t !== "object" || Array.isArray(t)) { bad.push("Ticket ist kein Objekt"); continue; }
+        const item = t as Record<string, unknown>;
+        for (const k of Object.keys(item)) if (!(k in defs.ticket_item.properties)) bad.push(`Ticket-Feld nicht erlaubt: ${k}`);
+        for (const req of defs.ticket_item.required) if (!(req in item)) bad.push(`Ticket-Pflichtfeld fehlt: ${req}`);
+        if (!Number.isInteger(item.number) || (item.number as number) < defs.ticket_item.properties.number.minimum) bad.push(`Ticket-number ungültig: ${String(item.number)}`);
+        if (typeof item.title !== "string" || item.title.length < defs.ticket_item.properties.title.minLength || item.title.length > defs.ticket_item.properties.title.maxLength) bad.push(`Ticket-title ungültig: ${String(item.title)}`);
+      }
+    }
+  } else if (ev.kind === "ticket_started" || ev.kind === "ticket_finished") {
+    if (!("ticket_number" in ev)) bad.push("ticket_number fehlt");
+    if ("tickets" in ev) bad.push("tickets verboten bei ticket_*");
+    const min = properties.ticket_number.minimum as number;
+    if (!Number.isInteger(ev.ticket_number) || (ev.ticket_number as number) < min) bad.push(`ticket_number ungültig: ${String(ev.ticket_number)}`);
   }
   if (Buffer.byteLength(raw, "utf8") > 4096) bad.push("Zeile länger als 4096 Bytes");
   return bad;
-};
+}
+
+test("#174/#175 einheitlicher Validator: beide kind-Fälle, Allowlist und Grenzen aus dem Schema", () => {
+  const at = "2026-12-09T12:00:00Z";
+  for (const ev of [
+    { kind: "ticket_started", written_at: at, ticket_number: 1 },
+    { kind: "ticket_finished", written_at: at, ticket_number: 99 },
+    { kind: "tickets_created", written_at: at, tickets: [{ number: 1, title: "Eins" }] },
+  ]) assert.deepEqual(eventViolations(ev), [], JSON.stringify(ev));
+  const bad: [Record<string, unknown>, string][] = [
+    [{ kind: "tickets_created", written_at: at }, "tickets fehlt bei tickets_created"],
+    [{ kind: "tickets_created", written_at: at, tickets: [{ number: 0, title: "x" }] }, "Ticket-number ungültig"],
+    [{ kind: "tickets_created", written_at: at, tickets: [{ number: 1, title: "" }] }, "Ticket-title ungültig"],
+    [{ kind: "tickets_created", written_at: at, tickets: [{ number: 1, title: "x", extra: true }] }, "Ticket-Feld nicht erlaubt: extra"],
+    [{ kind: "tickets_created", written_at: at, tickets: Array.from({ length: 101 }, (_, i) => ({ number: i + 1, title: "t" })) }, "mehr als 100 Tickets"],
+    [{ kind: "ticket_started", written_at: at, ticket_number: 1, tickets: [] }, "tickets verboten bei ticket_*"],
+    [{ kind: "ticket_started", written_at: at, ticket_number: 0 }, "ticket_number ungültig"],
+    [{ kind: "ticket_started", written_at: at }, "ticket_number fehlt"],
+    [{ kind: "anderes", written_at: at }, "kind ungültig"],
+    [{ kind: "ticket_started", written_at: "gestern", ticket_number: 1 }, "written_at ungültig"],
+    [{ kind: "ticket_started", written_at: at, ticket_number: 1, extra: 1 }, "Feld nicht erlaubt: extra"],
+  ];
+  for (const [ev, want] of bad) assert.ok(eventViolations(ev).some((v) => v.includes(want)), `${want}: ${eventViolations(ev).join("; ")}`);
+  // Schema-gültige Zeile, die nur an der 4096-Byte-Grenze scheitert
+  const long = JSON.stringify({ kind: "tickets_created", written_at: at, tickets: Array.from({ length: 50 }, (_, i) => ({ number: i + 1, title: "x".repeat(120) })) });
+  assert.ok(Buffer.byteLength(long, "utf8") > 4096);
+  assert.deepEqual(eventViolations(long), ["Zeile länger als 4096 Bytes"]);
+});
 
 test("factory-report ticket-start (normaler Weg, ohne REPO/ISSUE): genau eine gültige Zeile, kein gh, kein status.json/result.json", () => withWorld({}, (w) => {
   const r = report(w, ["ticket-start", "61"], { FACTORY_REPORT_MODE: "", FACTORY_WORK: w.dir });
@@ -210,7 +263,7 @@ test("factory-report ticket-start (normaler Weg, ohne REPO/ISSUE): genau eine g�
   assert.equal(ev.kind, "ticket_started");
   assert.equal(ev.ticket_number, 61);
   assert.match(ev.written_at, WRITTEN_AT);
-  assert.deepEqual(schemaViolations(l[0], ev), []);
+  assert.deepEqual(eventViolations(l[0]), []);
   assert.equal(lines(join(w.log, "gh-calls")).length, 0, "kein gh-Aufruf");
   assert.ok(!existsSync(join(w.dir, "result.json")), "kein result.json");
   assert.ok(!existsSync(join(w.dir, "status.json")), "kein status.json");
@@ -226,7 +279,7 @@ test("factory-report ticket-start (Dateimodus): gleiche Zeile, kein result.json"
   assert.deepEqual(Object.keys(ev).sort(), ["kind", "ticket_number", "written_at"]);
   assert.equal(ev.kind, "ticket_started");
   assert.equal(ev.ticket_number, 61);
-  assert.deepEqual(schemaViolations(l[0], ev), []);
+  assert.deepEqual(eventViolations(l[0]), []);
   assert.ok(!existsSync(join(w.dir, "result.json")), "kein result.json");
 }));
 
@@ -236,7 +289,7 @@ test("factory-report ticket-done meldet ticket_finished", () => withWorld({}, (w
   const ev = JSON.parse(lines(events(w))[0]);
   assert.equal(ev.kind, "ticket_finished");
   assert.equal(ev.ticket_number, 62);
-  assert.deepEqual(schemaViolations(lines(events(w))[0], ev), []);
+  assert.deepEqual(eventViolations(lines(events(w))[0]), []);
   assert.equal(lines(join(w.log, "gh-calls")).length, 0);
 }));
 
@@ -262,7 +315,7 @@ test("factory-report ticket-*: mehrere Aufrufe hängen mehrere gültige Zeilen i
   assert.equal(l.length, 3);
   assert.deepEqual(l.map((x) => { const e = JSON.parse(x); return [e.kind, e.ticket_number]; }),
     [["ticket_started", 61], ["ticket_finished", 61], ["ticket_started", 62]]);
-  for (const raw of l) assert.deepEqual(schemaViolations(raw, JSON.parse(raw)), []);
+  for (const raw of l) assert.deepEqual(eventViolations(raw), []);
 }));
 
 test("factory-report ticket-*: die geschriebene Datei ergibt ticket.started/ticket.finished im LiveRun", () => withWorld({}, (w) => {
@@ -391,28 +444,11 @@ function firstEvent(w: World): Record<string, unknown> {
   return JSON.parse(l[0]) as Record<string, unknown>;
 }
 
-// Schema aus E-1: die Prüfung liest die Grenzen aus der Vertragsdatei, keine neue Dependency.
-const FACTORY_EVENTS_SCHEMA = JSON.parse(readFileSync(join(ROOT, "docs/contracts/live-events/v1/factory-events.schema.json"), "utf8"));
+/** Dünner Wrapper um `eventViolations` für die #175-Tests: gültige Zeile oder Assertion-Fehler. */
 function assertFactoryEvent(line: string): { kind: string; written_at: string; tickets: { number: number; title: string }[] } {
-  const schema = FACTORY_EVENTS_SCHEMA;
-  const ev = JSON.parse(line) as Record<string, unknown>;
-  for (const k of Object.keys(ev)) assert.ok(Object.keys(schema.properties).includes(k), `unbekanntes Feld ${k}`);
-  const ticketsRule = schema.allOf.find((r: { if?: { properties?: { kind?: { const?: string } } } }) => r.if?.properties?.kind?.const === "tickets_created");
-  assert.ok(ticketsRule, "tickets_created-Regel fehlt");
-  for (const req of ticketsRule.then.required) assert.ok(req in ev, `${req} fehlt`);
-  assert.ok(schema.properties.kind.enum.includes(ev.kind), "kind erlaubt");
-  assert.ok(!("ticket_number" in ev), "ticket_number bei tickets_created verboten");
-  assert.ok(typeof ev.written_at === "string" && new RegExp(schema.properties.written_at.pattern).test(ev.written_at), "written_at-Muster");
-  assert.ok(Array.isArray(ev.tickets), "tickets ist eine Liste");
-  const list = ev.tickets as Record<string, unknown>[];
-  assert.ok(list.length <= schema.$defs.tickets.maxItems, `höchstens ${schema.$defs.tickets.maxItems} Tickets`);
-  const item = schema.$defs.ticket_item;
-  for (const t of list) {
-    assert.deepEqual(Object.keys(t).sort(), [...item.required].sort(), "Ticket nur number/title");
-    assert.ok(Number.isInteger(t.number) && (t.number as number) >= item.properties.number.minimum, `number ≥ ${item.properties.number.minimum}`);
-    assert.ok(typeof t.title === "string" && t.title.length >= item.properties.title.minLength && t.title.length <= item.properties.title.maxLength, "title-Länge");
-  }
-  return ev as { kind: string; written_at: string; tickets: { number: number; title: string }[] };
+  const bad = eventViolations(line);
+  assert.deepEqual(bad, [], bad.join("; "));
+  return JSON.parse(line) as { kind: string; written_at: string; tickets: { number: number; title: string }[] };
 }
 
 test("#175 Abfragefelder: gh wird strukturiert zu issue view … --json subIssues aufgerufen; Reihenfolge, number/title, ungültige Knoten verworfen", () => withWorld({}, (w) => {
@@ -505,6 +541,50 @@ test("#175 /to-tickets scheitert (CODE ≠ 0): keine Ticketabfrage, keine Zeile"
   assert.equal(eventLines(w).length, 0);
 }));
 
+/** Ruft `maybe_write_tickets_created` mit Stub für `reported_end` auf (die Funktion ruft sie dynamisch auf). */
+function runMaybeTickets(w: World, o: { reportedEnd?: 0 | 1; env?: Record<string, string> } = {}) {
+  const raw = join(w.dir, "subissues.json");
+  writeFileSync(raw, JSON.stringify({ subIssues: { totalCount: 1, nodes: [{ number: 7, title: "Sieben" }] } }));
+  return runShell(
+    w,
+    [entryFunction("write_tickets_created"), entryFunction("maybe_write_tickets_created"), `reported_end() { return ${o.reportedEnd ?? 1}; }`],
+    `maybe_write_tickets_created 0 7 a/b ${w.dir}`,
+    { FAKE_GH_SUBISSUES: raw, FAKE_GH_EXIT: "1", ...o.env },
+  );
+}
+
+test("#175 Dateimodus: maybe_write_tickets_created kehrt sofort zurück (kein gh, keine Zeile)", () => withWorld({}, (w) => {
+  const r = runMaybeTickets(w, { reportedEnd: 1, env: { FACTORY_REPORT_MODE: "file" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0, "kein gh-Aufruf im Dateimodus");
+  assert.equal(eventLines(w).length, 0, "keine Zeile im Dateimodus");
+}));
+
+test("#175 ohne Endstand (reported_end = 1): Ticketliste wird gemeldet, genau eine Abfrage und eine Zeile", () => withWorld({}, (w) => {
+  const r = runMaybeTickets(w, { reportedEnd: 1 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 1, "genau eine Abfrage");
+  const l = eventLines(w);
+  assert.equal(l.length, 1);
+  assert.equal((JSON.parse(l[0]) as { kind: string }).kind, "tickets_created");
+}));
+
+test("#175 mit Endstand (reported_end = 0): keine Abfrage, keine Zeile", () => withWorld({}, (w) => {
+  const r = runMaybeTickets(w, { reportedEnd: 0 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(join(w.log, "gh-calls")).length, 0, "keine Abfrage nach Rückfrage/Fehler");
+  assert.equal(eventLines(w).length, 0);
+}));
+
+test("#175 fehlendes Verzeichnis: write_tickets_created legt es an und schreibt die Zeile", () => withWorld({}, (w) => {
+  const dir = join(w.dir, "neu", "unter");
+  const raw = join(w.dir, "subissues.json");
+  writeFileSync(raw, JSON.stringify({ subIssues: { totalCount: 1, nodes: [{ number: 7, title: "Sieben" }] } }));
+  const r = runShell(w, [entryFunction("write_tickets_created")], `write_tickets_created 7 a/b ${dir}`, { FAKE_GH_SUBISSUES: raw, FAKE_GH_EXIT: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(join(dir, "factory-events.jsonl")).length, 1);
+}));
+
 // ---------- U-01: der alte Pfad ist unverändert ----------
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -514,8 +594,10 @@ const stripGuarded = (s: string) => s.replace(/^# --- GUARDED BEGIN ---\n[\s\S]*
 // E-3.2/#175: Nach erfolgreichem /to-tickets wird die strukturierte Ticketliste als Zeile
 // `factory-events.jsonl` ergänzt (`write_tickets_created`/`maybe_write_tickets_created` und der Aufruf).
 // Der Code liegt hinter dem geschützten Block, deshalb ändert sich nur die Prüfsumme des freien Teils.
+// Code-Review E-3.2: Im Dateimodus kehrt `maybe_write_tickets_created` sofort zurück (kein gh, keine Zeile),
+// und `write_tickets_created` legt das Zielverzeichnis an (`mkdir -p`). Beides ändert nur den freien Teil.
 test("U-01 ohne die markierten Blöcke sind entrypoint.sh und factory-report Byte für Byte der Stand von origin/main (48e52dc) plus ISSUE_REPO (Ziel-Repository) und die Ticketliste (#174/#175)", () => {
-  assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "38580f79d44a615566d83c611a8c05157511375843dc6439e6206214d177e1fb");
+  assert.equal(sha(stripGuarded(readFileSync(ENTRYPOINT, "utf8"))), "f0774db8c01a2614d61e9009f56629f89fd9030d4b40f8b490fe77c987cec2bf");
   assert.equal(sha(stripGuarded(readFileSync(REPORT, "utf8"))), "b58f6547ec6ecf5e541735b65ce4dd3bb0048794c9e1ab452f5fe2508adb52b8");
   for (const f of [ENTRYPOINT, REPORT]) assert.equal((readFileSync(f, "utf8").match(/# --- GUARDED BEGIN ---/g) ?? []).length, 1, "genau ein Block je Datei");
 });

@@ -869,13 +869,24 @@ export async function findMergedPr(
   return find(target.work, issue.number, "merged");
 }
 
+/**
+ * Entfernt die Quellen eines vorherigen Laufs aus dem Job-Verzeichnis, bevor ein neuer Container startet.
+ * Das Verzeichnis wird bei Wiederaufnahme (rework/answer/change-request) wiederverwendet; ein neuer Lauf
+ * startet mit `factory_offset: 0` und darf deshalb keine Zeilen eines Vorlaufs erneut lesen.
+ * `tickets.json` bleibt bewusst liegen: Meldungen des Agenten überstehen Wiederaufnahme und Neustart.
+ */
+export function clearRunSources(dir: string) {
+  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json", "factory-events.jsonl"]) {
+    rmSync(join(dir, f), { force: true });
+  }
+}
+
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, work = repo) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  // tickets.json bleibt bewusst liegen: Meldungen des Agenten überstehen Wiederaufnahme und Neustart
-  for (const f of ["status.json", "verify.json", "verify.md", "acceptance.json"]) rmSync(join(dir, f), { force: true });
+  clearRunSources(dir);
   const hint = cfg.workflow === "pocock" && phase === "build" ? ticketHint(cfg, repo, issue.number) : "";
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra, hint].filter(Boolean).join(". ") || undefined, work));
 
