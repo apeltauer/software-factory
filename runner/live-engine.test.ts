@@ -705,3 +705,34 @@ test("Ergebniszeile ohne brauchbaren subtype: unknown statt eines ungültigen Er
   assert.equal(payload.synthetic, false);
   rmSync(r.dir, { recursive: true, force: true });
 });
+
+// ---------- Laufanfang: claude.jsonl existiert noch nicht (der Runner löscht sie vor dem Containerstart) ----------
+
+test("Laufanfang: fehlende Quelle ist keine Lücke; sobald der Container sie anlegt, wird normal gelesen", () => {
+  const r = setup();
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  run.pump();
+  assert.equal(run.readEvents().some((e) => e.type === "source.gap"), false, "noch nicht angelegt: keine Lücke");
+
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, ASSISTANT].join("\n") + "\n");
+  run.pump();
+  const events = run.readEvents();
+  assert.ok(events.some((e) => e.type === "invocation.started"), "danach wird gelesen");
+  assert.ok(events.some((e) => e.type === "agent.message"));
+  assert.equal(events.some((e) => e.type === "source.gap"), false);
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Quelle verschwindet nach dem ersten Lesen: das bleibt source.gap(not_regular_file)", () => {
+  const r = setup();
+  writeFileSync(join(r.job, "claude.jsonl"), INIT + "\n");
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  rmSync(join(r.job, "claude.jsonl"));
+  run.pump();
+  assert.ok(run.readEvents().some((e) => e.type === "source.gap" && (e.payload as Record<string, unknown>).reason === "not_regular_file"));
+  rmSync(r.dir, { recursive: true, force: true });
+});

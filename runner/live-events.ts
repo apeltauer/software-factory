@@ -600,7 +600,14 @@ export function readSource(path: string, state: RunState, opts: ReadOptions = {}
 
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch { result.gap = "not_regular_file"; result.eof = true; return result; }
+  catch (e) {
+    // Noch nie gesehen und noch nicht angelegt: Der Runner löscht `claude.jsonl` vor dem Containerstart, der Entrypoint legt sie
+    // wenige Sekunden später an. Das ist der Normalfall am Laufanfang, keine Lücke. Eine Datei, die es schon gab und die verschwand,
+    // ein Symlink (ELOOP) oder fehlende Rechte bleiben ein `source.gap(not_regular_file)`.
+    const neverSeen = state[inodeF] === null || state[inodeF] === undefined;
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT" && neverSeen) { result.eof = true; return result; }
+    result.gap = "not_regular_file"; result.eof = true; return result;
+  }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) { result.gap = "not_regular_file"; return result; }
