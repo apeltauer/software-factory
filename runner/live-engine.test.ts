@@ -3,16 +3,15 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CONTRACT_VERSION, MAX_SOURCE_LINE_BYTES, contentId, mapBatch, readSource, freshMapper, freshState,
+  CONTRACT_VERSION, EventWriter, MAX_SOURCE_LINE_BYTES, contentId, mapBatch, readSource, freshMapper, freshState,
   saveState, loadState,
 } from "./live-events.ts";
 import { LiveRun, attachRunId } from "./live-run.ts";
 import { corpusRoot, goldenRunId, loadManifest, readJsonlRaw } from "./live-corpus.ts";
-import { readFileSync } from "node:fs";
 
 type Run = { dir: string; job: string; live: string; state: string; clock: { now: Date; tick: () => Date } };
 
@@ -105,6 +104,90 @@ test("Zuordnung: init/Aufruf, Nachricht und Tool-Ergebnis; Inhalt liegt als Date
   assert.equal(content.bytes_original, 27);
   assert.equal(content.content_id, contentId(String(result.source_key), 0));
   assert.ok(existsSync(join(r.live, "content", `${content.content_id}.txt`)));
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+const HARMLESS = "harmless sample output";
+
+function toolUseLine(id: string, name: string, input: Record<string, unknown>): string {
+  return JSON.stringify({
+    type: "assistant", uuid: "u2", session_id: "session-0001", timestamp: "2026-12-09T12:00:01.000Z",
+    message: {
+      id: "msg_1", model: "example-model-1", role: "assistant", type: "message", usage: { input_tokens: 10, output_tokens: 5 },
+      content: [{ type: "tool_use", id, name, input }],
+    },
+    parent_tool_use_id: null,
+  });
+}
+
+function toolResultLine(id: string, content: string): string {
+  return JSON.stringify({
+    type: "user", uuid: "u3", session_id: "session-0001", timestamp: "2026-12-09T12:00:02.000Z",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: false, content }] },
+    parent_tool_use_id: null,
+  });
+}
+
+/** Ein Paar aus Werkzeugaufruf und -ergebnis durch einen echten Lauf schicken und das Ergebnis liefern. */
+function pairedResult(r: Run, toolUse: string, result: string): { content: Record<string, unknown>; run: LiveRun } {
+  writeFileSync(join(r.job, "claude.jsonl"), [INIT, toolUse, result].join("\n") + "\n");
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  return { content: run.readEvents().find((e) => e.type === "agent.tool_result")!.content as Record<string, unknown>, run };
+}
+
+test("Stufe-1-Pfadsperre: Ergebnis eines Read auf eine gesperrte Datei wird vollständig gesperrt", () => {
+  for (const path of ["/work/repo/.env", "/work/repo/.envrc", "/work/repo/id_custom", "/work/repo/credentials-1.json", "/work/repo/deploy/key.pem", "/work/repo/.npmrc"]) {
+    const r = setup();
+    // Der Pfad steht nur im zugehörigen tool_use; der Ergebnistext selbst sieht harmlos aus.
+    const { content, run } = pairedResult(r, toolUseLine("call_read", "Read", { file_path: path }), toolResultLine("call_read", HARMLESS));
+    assert.equal(content.state, "blocked", `${path}: nicht gesperrt`);
+    assert.equal(content.block_class, "path_rule", `${path}: falsche Klasse`);
+    assert.equal(content.bytes_stored, 0, `${path}: Bytes gespeichert`);
+    assert.equal(content.preview, undefined, `${path}: Vorschau gespeichert`);
+    assert.ok(!existsSync(join(r.live, "content", `${content.content_id}.txt`)), `${path}: Datei geschrieben`);
+    // Die Eingabe des Aufrufs ist nirgends Rohinhalt: der Zustand trägt nur die Blockklasse.
+    const state = readFileSync(join(r.state, `${run.runId}.json`), "utf8");
+    assert.ok(!state.includes(path) && !state.includes(HARMLESS), `${path}: Rohinhalt im Zustand`);
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test("Stufe-1-Pfadsperre: Ergebnis eines Umgebungs-Dumps ist als env_dump gesperrt", () => {
+  for (const command of ["printenv", "/usr/bin/env", "env | sort", "ENV"]) {
+    const r = setup();
+    const { content } = pairedResult(r, toolUseLine("call_env", "Bash", { command }), toolResultLine("call_env", "HOME=/root"));
+    assert.equal(content.state, "blocked", `${command}: nicht gesperrt`);
+    assert.equal(content.block_class, "env_dump", `${command}: falsche Klasse`);
+    assert.equal(content.bytes_stored, 0);
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test("Stufe-1-Pfadsperre greift nicht auf harmlose Aufrufe über", () => {
+  const cases: [string, string, Record<string, unknown>][] = [
+    ["Read", "call_ok1", { file_path: "/work/repo/src/main.ts" }],
+    ["Grep", "call_ok2", { pattern: "env" }],
+    ["Bash", "call_ok3", { command: "npm test" }],
+  ];
+  for (const [name, id, input] of cases) {
+    const r = setup();
+    const { content } = pairedResult(r, toolUseLine(id, name, input), toolResultLine(id, HARMLESS));
+    assert.equal(content.state, "stored", `${name} ${JSON.stringify(input)}: zu Unrecht gesperrt`);
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test("Zustand: Run-Metadaten (mode) liegen außerhalb live/ und überstehen das Speichern", () => {
+  const r = setup();
+  const run = runFor(r);
+  run.start();
+  run.pump();
+  assert.equal(run.runState.mode, "new");
+  const saved = JSON.parse(readFileSync(join(r.state, `${run.runId}.json`), "utf8")) as Record<string, unknown>;
+  assert.equal(saved.mode, "new");
+  assert.ok(!existsSync(join(r.live, `${run.runId}.json`)), "Zustand liegt in live/");
   rmSync(r.dir, { recursive: true, force: true });
 });
 
@@ -237,6 +320,38 @@ test("factory-events.jsonl: gültige Zeilen ergeben Ereignisse, eine ungültige 
   assert.ok(events.some((e) => e.type === "ticket.started"));
   assert.ok(events.some((e) => e.type === "ticket.finished"));
   assert.ok(events.some((e) => e.type === "event.rejected" && (e.payload as Record<string, unknown>).reason_code === "invalid_json"));
+  rmSync(r.dir, { recursive: true, force: true });
+});
+
+test("Segmentwechsel: seq bleibt in Lesereihenfolge fortlaufend", () => {
+  const r = setup();
+  let id = 0;
+  const writer = new EventWriter({
+    liveDir: r.live,
+    header: {
+      run_id: "01JXRN00000000000000000001", stream_id: "01JXST00000000000000000001",
+      repo: "example-org/example-repo", issue: 1, phase: "build", mode: "new",
+      workflow: "pocock", model_configured: "example-model-1",
+    },
+    clock: r.clock.tick,
+    eventId: () => `01JXEV${String(++id).padStart(20, "0")}`,
+  });
+  const draft = (n: number) => ({ type: "agent.message", provenance: "agent_stream" as const, source_key: `k${n}`, payload: { n } });
+  for (let n = 1; n <= 3; n++) writer.write(draft(n), r.clock.now);
+  // Genau eine Stunde später wird das Segment abgeschlossen; das auslösende Ereignis gehört ins neue.
+  r.clock.now = new Date(r.clock.now.getTime() + 61 * 60 * 1000);
+  for (let n = 4; n <= 5; n++) writer.write(draft(n), r.clock.now);
+
+  const dir = join(r.live, "events", "01JXST00000000000000000001");
+  const files = readdirSync(dir).filter((f) => /^\d{8}\.jsonl$/.test(f)).sort();
+  assert.equal(files.length, 2);
+  const events = files.flatMap((f) =>
+    readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>));
+  // Ein Leser, der Segmente der Reihe nach liest, sieht eine lückenlose, aufsteigende seq.
+  assert.deepEqual(events.map((e) => e.seq), events.map((_, i) => i + 1));
+  assert.equal(events[3].type, "segment.closed");
+  assert.equal((events[3].payload as Record<string, unknown>).segment, "00000001");
+  assert.equal(events[4].type, "agent.message");
   rmSync(r.dir, { recursive: true, force: true });
 });
 

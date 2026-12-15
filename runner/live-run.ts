@@ -7,7 +7,7 @@ import {
 import { join } from "node:path";
 import {
   ContentStore, DEFAULT_DRAIN_MS, DEFAULT_TICK_MS, SOURCE_ALIVE_MS,
-  type Clock, type ContentBudget, type ContentKind, type ContentObject, type EventDraft, type IdGen, type MapContext,
+  type BlockClass, type Clock, type ContentBudget, type ContentKind, type ContentObject, type EventDraft, type IdGen, type MapContext,
   type MapperState, type ReadResult, type RunHeader, type RunState,
   defaultBudget, decideContent, freshMapper, freshState, loadState, mapBatch, parseSourceLine,
   readSource, rejectedDraft, saveState, sharedEventWriter, sourceTime, ulid,
@@ -78,15 +78,17 @@ export class LiveRun {
       eventId: opts.eventId ?? (() => ulid()),
     });
     this.state = loadState(this.stateDir, opts.header.run_id) ?? freshState(opts.header.run_id);
+    this.state.mode = this.header.mode;
     this.state.bytes_stored = opts.initialStoredBytes ?? this.state.bytes_stored ?? 0;
     this.mapper = freshMapper();
     this.mapper.invocation_no = this.state.invocation_no ?? 0;
     this.mapper.message_usage = this.state.message_usage ?? {};
+    this.mapper.open_tools = this.state.open_tools ?? {};
     this.ctx = {
       run_id: this.header.run_id, phase: this.header.phase, mode: this.header.mode,
       model_configured: this.header.model_configured, workflow: this.header.workflow,
       budget: this.contentStoreBudget, knownSecrets: opts.knownSecrets ?? [],
-      putContent: (sourceKey, index, kind, text) => this.putContent(sourceKey, index, kind, text),
+      putContent: (sourceKey, index, kind, text, blockHint) => this.putContent(sourceKey, index, kind, text, blockHint),
     };
   }
 
@@ -94,9 +96,9 @@ export class LiveRun {
   get streamId() { return this.header.stream_id; }
   get runState(): RunState { return this.state; }
 
-  private putContent(sourceKey: string, index: number, kind: ContentKind, text: string): ContentObject {
+  private putContent(sourceKey: string, index: number, kind: ContentKind, text: string, blockHint?: BlockClass): ContentObject {
     const decision = decideContent({
-      sourceKey, index, kind, text,
+      sourceKey, index, kind, text, blockHint,
       budget: { ...this.contentStoreBudget, storedBytes: this.state.bytes_stored },
       knownSecrets: this.opts.knownSecrets ?? [],
       stage1Enabled: this.opts.stage1Enabled,
@@ -208,6 +210,8 @@ export class LiveRun {
     flush();
     this.state.invocation_no = this.mapper.invocation_no;
     this.state.message_usage = this.mapper.message_usage;
+    // Offene Werkzeugaufrufe gehören zum Zustand: ein Ergebnis nach einem Neustart wird weiter gesperrt.
+    this.state.open_tools = this.mapper.open_tools;
     return processed;
   }
 

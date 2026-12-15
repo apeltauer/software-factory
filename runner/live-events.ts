@@ -158,7 +158,10 @@ const SECRET_PATTERNS: RegExp[] = [
   /"(?:token|secret|password|api_key|apikey)"\s*:\s*"[^"]{4,}"/i,
 ];
 
-const PATH_RULE = /(?:^|[\\/\s"'`])[\w.-]*(?:\.env(?:\.[\w-]+)?|\.pem|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|credentials(?:\.[\w-]+)?|\.npmrc|\.netrc)(?:$|[\s"'`:,])/i;
+const PATH_RULE = /(?:^|[\\/\s"'`])(?:[\w.-]*\.env[\w.-]*|[\w.-]*\.pem|id_[\w.-]*|credentials[\w.-]*|\.npmrc|\.netrc)(?:$|[\s"'`:,])/i;
+
+/** Befehl, der die Umgebung ausliest (`env`, `printenv`), auch über einen Pfad wie `/usr/bin/env`. */
+const ENV_DUMP_COMMAND = /(?:^|[\s;&|()"'`/])(?:printenv|env)(?=$|[\s;&|()"'`/])/i;
 
 /** Sieht der Text wie ein Umgebungs-Dump aus? (mindestens zwei KEY=VALUE-Zeilen) */
 function looksLikeEnvDump(text: string): boolean {
@@ -190,6 +193,19 @@ export function stage1(text: string, knownSecrets: string[] = [], sourceKey?: st
   if (looksLikeEnvDump(text)) return { blocked: true, block_class: "env_dump" };
   if (looksUncertain(text)) return { blocked: true, block_class: "uncertain" };
   return { blocked: false };
+}
+
+/**
+ * Blockklasse, die ein Werkzeugaufruf für sein Ergebnis erzwingt: Ein `Read` auf eine gesperrte Datei
+ * oder ein Befehl mit solchem Pfad sperrt das Ergebnis auch dann, wenn dessen Text harmlos aussieht.
+ * Bewertet wird nur die Eingabe des Aufrufs; gespeichert wird daraus nie Inhalt, nur die Klasse.
+ */
+function toolGuardClass(input: unknown): BlockClass | undefined {
+  if (!isObj(input) || Object.keys(input).length === 0) return undefined;
+  const command = typeof input.command === "string" ? input.command : "";
+  if (command && ENV_DUMP_COMMAND.test(command)) return "env_dump";
+  if (PATH_RULE.test(JSON.stringify(input))) return "path_rule";
+  return undefined;
 }
 
 export type ContentBudget = { maxBytes: number; previewBytes: number; storedBytes: number; runLimit: number };
@@ -249,6 +265,8 @@ export function decideContent(opts: {
   budget: ContentBudget;
   knownSecrets?: string[];
   stage1Enabled?: boolean;
+  /** Blockklasse, die der zugehörige Werkzeugaufruf erzwingt (Pfadsperre, Umgebungs-Dump). */
+  blockHint?: BlockClass;
 }): ContentDecision {
   const { sourceKey, index, kind, text, budget } = opts;
   const original = byteLen(text);
@@ -259,6 +277,9 @@ export function decideContent(opts: {
     const s = stage1(text, opts.knownSecrets ?? [], sourceKey);
     if (s.blocked) {
       return { content: { ...base, bytes_stored: 0, state: "blocked", block_class: s.block_class }, store: null };
+    }
+    if (opts.blockHint) {
+      return { content: { ...base, bytes_stored: 0, state: "blocked", block_class: opts.blockHint }, store: null };
     }
   }
   if (budget.storedBytes + original > budget.runLimit) {
@@ -321,6 +342,9 @@ export class EventWriter {
 
   /** Die nächste Ereigniszeile. `observedAt` gilt für alle Zeilen eines Takts. */
   write(draft: EventDraft, observedAt: Date): Event {
+    // Zuerst abschließen: `segment.closed` gehört in das alte Segment und bekommt die kleinere `seq`.
+    // So bleibt `seq` auch über Segmente hinweg in Lesereihenfolge lückenlos aufsteigend.
+    this.maybeRotate(observedAt);
     const event: Event = {
       v: CONTRACT_VERSION,
       event_id: this.nextId(),
@@ -333,7 +357,6 @@ export class EventWriter {
     // Run- und Stream-Felder in vertraglicher Reihenfolge; optionale Felder nur wenn gesetzt.
     const line = JSON.stringify(event) + "\n";
     if (Buffer.byteLength(line) > MAX_EVENT_BYTES) throw new Error("Ereigniszeile überschreitet 8 KB");
-    this.maybeRotate(observedAt);
     const fd = openSync(this.segmentPath(this.segment), constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o640);
     try { writeSync(fd, line); fsyncSync(fd); } finally { closeSync(fd); }
     this.segmentBytes += Buffer.byteLength(line);
@@ -436,6 +459,8 @@ export class ContentStore {
 
 export type RunState = {
   run_id: string;
+  /** Run-Metadatum aus dem Header; der Zustand beschreibt den Lauf auch ohne den Ereignisstrom. */
+  mode: string;
   offset: number;
   line: number;
   epoch: number;
@@ -450,13 +475,13 @@ export type RunState = {
   bytes_stored: number;
   segment: number;
   seq: number;
-  open_tools: Record<string, string>;
+  open_tools: Record<string, BlockClass>;
   message_usage: Record<string, Record<string, number | null>>;
 };
 
 export function freshState(runId: string): RunState {
   return {
-    run_id: runId, offset: 0, line: 0, epoch: 1, inode: null, invocation_no: 0, step_counter: 0, last_step: null,
+    run_id: runId, mode: "", offset: 0, line: 0, epoch: 1, inode: null, invocation_no: 0, step_counter: 0, last_step: null,
     factory_offset: 0, factory_line: 0, factory_epoch: 1, factory_inode: null, bytes_stored: 0,
     segment: 1, seq: 0, open_tools: {}, message_usage: {},
   };
@@ -640,17 +665,32 @@ export type MapContext = {
   budget: ContentBudget;
   knownSecrets: string[];
   /** Inhalt ablegen und die content-Struktur zurückgeben (Datei vor Ereigniszeile). */
-  putContent: (sourceKey: string, index: number, kind: ContentKind, text: string) => ContentObject;
+  putContent: (sourceKey: string, index: number, kind: ContentKind, text: string, blockHint?: BlockClass) => ContentObject;
 };
+
+/** Obergrenze offener Werkzeugaufrufe im Zustand; ein Ergebnis, das nie kommt, wächst nicht unbegrenzt. */
+const MAX_OPEN_TOOLS = 512;
 
 export type MapperState = {
   invocation_no: number;
   session_id?: string;
   no_init: boolean;
   message_usage: Record<string, Record<string, number | null>>;
+  /** Offene Werkzeugaufrufe: `tool_use_id` → Blockklasse für das Ergebnis (nur die Klasse, nie die Eingabe). */
+  open_tools: Record<string, BlockClass>;
 };
 
-export function freshMapper(): MapperState { return { invocation_no: 0, no_init: false, message_usage: {} }; }
+/** Merkt die Blockklasse eines Aufrufs bis zu seinem Ergebnis; die älteste Angabe weicht bei Überlauf. */
+function rememberTool(mapper: MapperState, toolUseId: string, guard: BlockClass | undefined) {
+  if (!guard) return;
+  mapper.open_tools[toolUseId] = guard;
+  const ids = Object.keys(mapper.open_tools);
+  if (ids.length > MAX_OPEN_TOOLS) delete mapper.open_tools[ids[0]];
+}
+
+export function freshMapper(): MapperState {
+  return { invocation_no: 0, no_init: false, message_usage: {}, open_tools: {} };
+}
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
@@ -737,6 +777,8 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
     if (bt === "tool_use" && isObj(block)) {
       const input = block.input;
       const inputText = isObj(input) && Object.keys(input).length > 0 ? JSON.stringify(input) : null;
+      // Bis zum Ergebnis merken, ob der Aufruf sein Ergebnis sperrt (Pfadsperre, Umgebungs-Dump).
+      if (typeof block.id === "string") rememberTool(mapper, block.id, toolGuardClass(input));
       out.push({
         ...base({ agent_instance_id: agentInstance(ev, "line") }),
         type: "agent.tool_use", source_key: `${sourceKey}#1`,
@@ -784,8 +826,14 @@ export function mapLine(mapper: MapperState, ev: Obj, sourceKey: string, ctx: Ma
           : Array.isArray(block.content)
             ? block.content.filter((b) => isObj(b) && typeof (b as Obj).text === "string").map((b) => String((b as Obj).text)).join("\n")
             : "";
+        const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
+        // Die Sperre des Aufrufs gilt für sein Ergebnis: der Pfad steht im Aufruf, nicht im Ergebnistext.
+        const blockHint = toolUseId ? mapper.open_tools[toolUseId] : undefined;
+        if (toolUseId) delete mapper.open_tools[toolUseId];
         const key = multi ? `${sourceKey}#${index}` : sourceKey;
-        const contentObj = text.length > 0 ? ctx.putContent(key, index, "tool_output", text) : undefined;
+        const contentObj = text.length > 0
+          ? ctx.putContent(key, index, "tool_output", text, blockHint)
+          : undefined;
         out.push({
           ...base({ agent_instance_id: agentInstance(ev, "line") }),
           type: "agent.tool_result", source_key: key,
