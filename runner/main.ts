@@ -14,6 +14,7 @@ import { buildDockerArgs } from "./ci-docker.ts";
 import { createLiveRuntime } from "./ci-live.ts";
 import { createRerunRuntime } from "./ci-rerun.ts";
 import { createWire, recoverWireAtStart, type WireHost } from "./ci-wire.ts";
+import { fetchLease, leaseSecrets, type Lease } from "./provider-lease.ts";
 import { SOURCE_ALIVE_MS, ulid, writeIdleAlive } from "./live-events.ts";
 import { LiveRun, attachRunId } from "./live-run.ts";
 
@@ -190,14 +191,40 @@ export function agentAuthVar(env: AgentEnv = process.env): string {
 export const hasAgentLogin = (env: AgentEnv = process.env) =>
   !!(env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY);
 /** `-e NAME`-Paare für `docker run`: nur Namen. Die Werte kommen aus der Umgebung des Runners, nie aus der Kommandozeile. */
-export function agentEnvArgs(env: AgentEnv = process.env): string[] {
-  return [agentAuthVar(env), "ANTHROPIC_BASE_URL"].flatMap((n) => ["-e", n]);
+export function agentEnvArgs(env: AgentEnv = process.env, withBaseUrl = true): string[] {
+  return [agentAuthVar(env), ...(withBaseUrl ? ["ANTHROPIC_BASE_URL"] : [])].flatMap((n) => ["-e", n]);
+}
+
+// ---------- Provider-Auswahl vom Management (ADR 0026) ----------
+// Ohne `SF_MANAGEMENT_TOKEN` geschieht nichts davon (V-6): Zugang und Modell kommen wie bisher aus `secrets.env`/`config.json`.
+// Mit Token holt jeder Run sein Profil vom Management und gilt nur für diesen Run. Bei Fehlern: Rückfall auf die bisherige
+// Konfiguration und ein Ereignis mit festem Grundcode (nie mit Inhalten der Antwort).
+
+/** Geheime Werte der zuletzt angewendeten Profile: Sie stehen nicht in `process.env` und gehören trotzdem in die Geheimnis-Filter. */
+const leaseKnownSecrets: string[] = [];
+const rememberLeaseSecrets = (lease: Lease) => {
+  for (const v of leaseSecrets(lease)) if (!leaseKnownSecrets.includes(v)) leaseKnownSecrets.push(v);
+  while (leaseKnownSecrets.length > 16) leaseKnownSecrets.shift();
+};
+
+/** Holt das Profil für den nächsten Run, oder `null` für „bisherige Konfiguration“. Wirft nie. */
+export async function acquireLease(env: AgentEnv = process.env, fetchImpl?: Parameters<typeof fetchLease>[0]["fetchImpl"]): Promise<Lease | null> {
+  const result = await fetchLease({ url: env.SF_MANAGEMENT_URL, token: env.SF_MANAGEMENT_TOKEN, fetchImpl });
+  if (result === null) return null;
+  if ("fallback" in result) {
+    log("provider:fallback", { reason: result.fallback });
+    return null;
+  }
+  rememberLeaseSecrets(result.lease);
+  log("provider:applied", { kind: result.lease.kind, model: result.lease.model, version: result.lease.version, ...(result.lease.profile ? { profile: result.lease.profile.id } : {}) });
+  return result.lease;
 }
 
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
+    .replace(/sk-or-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
     .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
 }
@@ -762,7 +789,7 @@ function startIdleHeartbeat(getCfg: () => Config) {
 function liveKnownSecrets(cfg: Config): string[] {
   return [
     process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN,
-    process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password,
+    process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password, ...leaseKnownSecrets,
   ].filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
@@ -872,14 +899,14 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
  * Was für den Container eines Laufs gilt. `imageRepo` ist das Repository, dessen `.factory/Dockerfile` das Image bestimmt (das Ziel, nicht das Issue-Repository).
  * Container und Job-Verzeichnis tragen das Issue-Repository (eindeutig je Repository und Nummer), das Ziel steht zusätzlich als Label `sf.work`.
  */
-export function launchPlan(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, work: string, dir: string, scen: string, env: AgentEnv = process.env) {
+export function launchPlan(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, work: string, dir: string, scen: string, env: AgentEnv = process.env, extraEnv: readonly string[] = ["ANTHROPIC_BASE_URL"]) {
   return {
     name: containerName(repo, issue.number),
     imageRepo: work,
     input: {
       guarded: false as const, name: containerName(repo, issue.number), repo, issue: issue.number, phase, mode, model: cfg.model, workflow: cfg.workflow,
       ...(work !== repo ? { work } : {}),
-      limits: agentLimits(cfg), authVar: agentAuthVar(env), extraEnv: ["ANTHROPIC_BASE_URL"], workDir: dir, scenariosDir: scen,
+      limits: agentLimits(cfg), authVar: agentAuthVar(env), extraEnv: [...extraEnv], workDir: dir, scenariosDir: scen,
     },
   };
 }
@@ -933,8 +960,12 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await docker(["rm", "-f", name]).catch(() => {});
   // Die Argumente baut `buildDockerArgs` (ci-docker.ts); `guarded: false` ist der bisherige Weg, Byte für Byte (T-60).
   // Die Werte von GH_TOKEN und dem Claude-Zugang kommen aus der Umgebung, nicht aus der Kommandozeile.
-  const plan = launchPlan(cfg, repo, issue, phase, mode, work, dir, scen);
-  await docker(buildDockerArgs({ ...plan.input, image: await imageFor(cfg, plan.imageRepo) }), { GH_TOKEN: ghToken });
+  // Provider-Profil des Managements nur für diesen Run (ADR 0026). Ohne Profil: unverändert (Rückfall, V-3/V-6).
+  // Die Basis-URL des Runners geht nur mit, wenn das Profil selbst eine mitbringt; sonst bekäme ein Abo-Token die OpenRouter-URL.
+  const lease = await acquireLease();
+  const runEnv: AgentEnv = lease ? lease.env : process.env;
+  const plan = launchPlan(lease ? { ...cfg, model: lease.model } : cfg, repo, issue, phase, mode, work, dir, scen, runEnv, lease ? ("ANTHROPIC_BASE_URL" in lease.env ? ["ANTHROPIC_BASE_URL"] : []) : undefined);
+  await docker(buildDockerArgs({ ...plan.input, image: await imageFor(cfg, plan.imageRepo) }), { GH_TOKEN: ghToken, ...(lease ? lease.env : {}) });
   startLiveRun(cfg, repo, issue.number, phase, mode, dir, name);
   log("job:started", { repo, ...(work !== repo ? { work } : {}), issue: issue.number, phase, mode, container: name });
 }
@@ -1201,11 +1232,12 @@ async function maybeImprove(cfg: Config, freeSlots: number) {
   if (!existsSync(metrics)) writeFileSync(metrics, "");
   chownSync(work, CONTAINER_UID, CONTAINER_UID);
   const ghToken = (await gh(["auth", "token"])).trim();
+  const lease = await acquireLease();
   await docker(["run", "-d", "--name", "sf-improve", "--label", "sf.improve=1",
     ...agentLimits(cfg),
-    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, "-e", "GH_TOKEN", ...agentEnvArgs(),
+    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${lease ? lease.model : cfg.model}`, "-e", "GH_TOKEN", ...(lease ? agentEnvArgs(lease.env, "ANTHROPIC_BASE_URL" in lease.env) : agentEnvArgs()),
     "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
-    "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken });
+    "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken, ...(lease ? lease.env : {}) });
   log("improve:started", { repo: cfg.factoryRepo });
 }
 
@@ -1271,7 +1303,7 @@ const ciRoles = (cfg: Config) => ({
 const ciDeps = (cfg: Config, live?: CiReviewDeps["live"]): CiReviewDeps => ({
   gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
   log, now: () => Date.now(), postComment: comment, roles: ciRoles(cfg), redact,
-  knownSecrets: () => [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN, process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password]
+  knownSecrets: () => [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN, process.env.GH_TOKEN, process.env.GITHUB_TOKEN, cfg.preview?.password, ...leaseKnownSecrets]
     .filter((v): v is string => typeof v === "string" && v.length > 0),
   ...(live ? { live } : {}),
 });
