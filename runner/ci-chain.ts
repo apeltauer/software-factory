@@ -52,7 +52,7 @@ export type ContainerRunner = {
   remove(name: string): Promise<void>;
 };
 
-export type DockerExec = (args: string[], opts?: { timeoutMs?: number }) => Promise<{ status: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
+export type DockerExec = (args: string[], opts?: { timeoutMs?: number; env?: Record<string, string> }) => Promise<{ status: number | null; stdout: string; stderr: string; timedOut?: boolean }>;
 
 /** Echte Implementierung über die `docker`-CLI. Wird in Tests nur mit einem Fake-`exec` geprüft (kein echter Docker-Aufruf). */
 export function dockerCli(exec: DockerExec): ContainerRunner {

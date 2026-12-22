@@ -21,7 +21,9 @@ kommen wie bisher aus `secrets.env` und `config.json`.
   nie in der Kommandozeile.
 - Ein Abo- oder API-Schlüssel-Profil bekommt nie die `ANTHROPIC_BASE_URL` des Runners; OpenRouter bringt seine eigene mit.
 
-## Nicht abgedeckt
+## Geschützte CI-Selbstkorrektur-Kette
 
-Die geschützte CI-Selbstkorrektur-Kette (`ci-wire.ts`, `ci-host.ts`) verwendet weiterhin die Konfiguration aus `secrets.env`
-und `config.json`. Sie wird bewusst nicht verändert (Prüfsummen und Tests der geschützten Kette); Folgeaufgabe.
+Auch die Läufe der geschützten Kette (`ci-wire.ts`) holen sich Zugang und Modell einmal je Kette aus dem Management und fallen bei jedem
+Fehler auf `secrets.env`/`config.json` zurück. Das Modell muss dieselbe enge Zeichenmenge einhalten wie die geschützten Container
+(`[A-Za-z0-9._:/-]`), sonst wird es nicht verwendet. Die Schlüssel gehen nur über die Umgebung des `docker`-Aufrufs hinein
+(`dockerExec` mit `opts.env`), nie als Wert in die Argumente. Eine Kette, die länger läuft, behält ihr Profil bis zu ihrem Ende.

@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { dockerCli, runGuardedChain, type ChainDeps, type ChainOutcome, type HumanGate } from "./ci-chain.ts";
+import { dockerCli, runGuardedChain, type ChainDeps, type ChainOutcome, type DockerExec, type HumanGate } from "./ci-chain.ts";
 import type { CiFixSettings } from "./ci-fix.ts";
 import { buildChainConfig, chownTree, dockerExec, recoverAtStart, tokenGitRunner } from "./ci-host.ts";
 import { fileLedgerIO, type LedgerIO } from "./ci-ledger.ts";
@@ -16,6 +16,7 @@ import { createCiLive, recoverLostAttempt, type LiveDeps, type LiveRuntime } fro
 import type { CommentRoles, CiComment } from "./ci-markers.ts";
 import type { RerunRuntime } from "./ci-rerun.ts";
 import { isHumanCommentOpen, parseJson, type CiGh, type CiLive } from "./ci-review.ts";
+import { leaseSecretName, type Lease } from "./provider-lease.ts";
 
 export type WireHost = {
   dataDir: string;
@@ -29,6 +30,8 @@ export type WireHost = {
   /** Name der Umgebungsvariable mit dem Claude-Zugang (`agentAuthVar`) */
   authVar: string;
   imageFor: (repo: string) => Promise<string>;
+  /** Optional: Zugang und Modell aus dem Management (ADR 0026). `null` oder fehlend = `authVar`/`model` oben (Rückfall). Wirft nie. */
+  lease?: () => Promise<Lease | null>;
   /** Token des Hosts für Klon und Push (`gh auth token`). Nie im Container. */
   ghToken: () => Promise<string>;
   gh: CiGh;
@@ -39,6 +42,8 @@ export type WireHost = {
   setStage: (repo: string, issue: number, stage: "working" | "review") => Promise<void>;
   /** Nur für Tests */
   ledger?: LedgerIO;
+  /** Nur für Tests: ersetzt die echte `docker`-CLI */
+  exec?: DockerExec;
 };
 
 export const guardedPaths = (dataDir: string) => ({
@@ -58,18 +63,26 @@ function humanGateFor(host: WireHost, repo: string, issue: number): HumanGate {
   };
 }
 
+// Wie `SAFE_VALUE` in ci-docker.ts: ein Modell, das dort durchfiele, würde den Start der geschützten Container verweigern.
+const GUARDED_MODEL = /^[A-Za-z0-9._:/-]+$/;
+const withEnv = (exec: DockerExec, env: Record<string, string>): DockerExec => (args, opts) => exec(args, { ...opts, env });
+
 /** Die Abhängigkeiten der geschützten Kette für ein Issue */
 export async function chainDepsFor(host: WireHost, repo: string, issue: number, ledger: LedgerIO): Promise<ChainDeps> {
   const p = guardedPaths(host.dataDir);
   for (const d of [p.mountRoot, p.hostRoot, join(p.mountRoot, "scenarios")]) mkdirSync(d, { recursive: true, mode: 0o755 });
   const token = await host.ghToken();
   const image = await host.imageFor(repo);
+  // Profil aus dem Management für diese Kette; ein Modell außerhalb der engen Zeichenmenge wird nie verwendet (Rückfall).
+  const found = (await host.lease?.()) ?? null;
+  const lease = found !== null && GUARDED_MODEL.test(found.model) ? found : null;
   return {
-    gh: host.gh, ledger, container: dockerCli(dockerExec),
+    gh: host.gh, ledger, container: dockerCli(lease ? withEnv(host.exec ?? dockerExec, lease.env) : (host.exec ?? dockerExec)),
     mountRoot: p.mountRoot, hostRoot: p.hostRoot, scenariosDir: join(p.mountRoot, "scenarios"),
     cloneUrl: `https://github.com/${repo}.git`,
-    image, limits: host.limits, authVar: host.authVar, extraEnv: ["ANTHROPIC_BASE_URL"],
-    model: host.model, workflow: host.workflow, repo, issue, uid: host.uid,
+    image, limits: host.limits, authVar: lease ? leaseSecretName(lease.kind) : host.authVar,
+    extraEnv: lease ? ("ANTHROPIC_BASE_URL" in lease.env ? ["ANTHROPIC_BASE_URL"] : []) : ["ANTHROPIC_BASE_URL"],
+    model: lease ? lease.model : host.model, workflow: host.workflow, repo, issue, uid: host.uid,
     prepareOwner: (dir, uid) => { chownTree(dir, uid); },
     humanGate: humanGateFor(host, repo, issue),
     newRunId: () => randomUUID().replace(/-/g, "").slice(0, 20),
