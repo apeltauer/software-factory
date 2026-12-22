@@ -70,9 +70,9 @@ export function chownTree(dir: string, uid: number, ops: ChownOps = realChownOps
 
 // ---------- docker ----------
 
-/** Die echte `docker`-CLI. Kein Shell, Zeitlimit mit Kill, Umgebung des Runners (der Claude-Zugang kommt per `-e NAME` aus ihr). */
+/** Die echte `docker`-CLI. Kein Shell, Zeitlimit mit Kill, Umgebung des Runners, bei Bedarf ergänzt um `opts.env` (der Claude-Zugang kommt per `-e NAME` aus ihr, nie als Wert auf der Kommandozeile). */
 export const dockerExec: DockerExec = (args, opts = {}) => new Promise((resolve) => {
-  const child = spawn("docker", [...args], { stdio: ["ignore", "pipe", "pipe"], env: process.env });
+  const child = spawn("docker", [...args], { stdio: ["ignore", "pipe", "pipe"], env: opts.env ? { ...process.env, ...opts.env } : process.env });
   let out = "", err = "", timedOut = false, done = false;
   const cap = (s: string, chunk: Buffer) => (s.length < 32 * 1024 * 1024 ? s + chunk.toString("utf8") : s);
   child.stdout.on("data", (c: Buffer) => { out = cap(out, c); });

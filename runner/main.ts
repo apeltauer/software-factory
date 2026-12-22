@@ -1313,7 +1313,7 @@ const liveRuntime = createLiveRuntime();
 const rerunRuntime = createRerunRuntime();
 const ciWireHost = (cfg: Config): WireHost => ({
   dataDir: cfg.dataDir, limits: agentLimits(cfg), model: cfg.model, workflow: cfg.workflow, maxReworks: cfg.maxReworks,
-  uid: CONTAINER_UID, authVar: agentAuthVar(), imageFor: (repo) => imageFor(cfg, repo),
+  uid: CONTAINER_UID, authVar: agentAuthVar(), imageFor: (repo) => imageFor(cfg, repo), lease: () => acquireLease(),
   ghToken: async () => (await gh(["auth", "token"])).trim(),
   gh: (args, input) => run(["gh", ...args], { input, timeoutMs: 60_000 }),
   log, redact, roles: ciRoles(cfg), postComment: comment,
